@@ -831,12 +831,9 @@ pub async fn quick_clean_scan(drive: String) -> Result<QuickCleanResult, String>
             CategorySpec::new(
                 "browser_cache",
                 "Web Browser Caches",
-                "Temporary web images and page caches from Chrome & Edge",
-                vec![
-                    std::path::PathBuf::from(&local_appdata).join("Google").join("Chrome").join("User Data").join("Default").join("Cache"),
-                    std::path::PathBuf::from(&local_appdata).join("Microsoft").join("Edge").join("User Data").join("Default").join("Cache"),
-                ],
-                3,
+                "Multi-profile web caches, V8 code caches, Service Worker & GPU caches (Chrome, Edge, Brave)",
+                vec![],
+                0,
                 true,
                 true,
             ),
@@ -878,6 +875,21 @@ pub async fn quick_clean_scan(drive: String) -> Result<QuickCleanResult, String>
     let categories: Vec<CleanCategoryItem> = specs
         .into_par_iter()
         .map(|spec| {
+            if spec.id == "browser_cache" {
+                let (cat_size, cat_files, display_path) =
+                    crate::browser_cache::scan_quick_clean_browser_caches();
+                return CleanCategoryItem {
+                    id: spec.id.to_string(),
+                    name: spec.name.to_string(),
+                    description: spec.description.to_string(),
+                    path: display_path,
+                    size_bytes: cat_size,
+                    file_count: cat_files,
+                    is_selected: spec.is_selected,
+                    is_safe: spec.is_safe,
+                };
+            }
+
             let mut cat_size = 0u64;
             let mut cat_files = 0usize;
 
@@ -974,12 +986,9 @@ pub async fn quick_clean_purge(drive: String, category_ids: Vec<String>) -> Resu
                 total_removed += c;
             }
             "browser_cache" => {
-                let p1 = std::path::PathBuf::from(&local_appdata).join("Google").join("Chrome").join("User Data").join("Default").join("Cache");
-                let p2 = std::path::PathBuf::from(&local_appdata).join("Microsoft").join("Edge").join("User Data").join("Default").join("Cache");
-                let (f1, c1) = purge_dir_contents(&p1);
-                let (f2, c2) = purge_dir_contents(&p2);
-                total_freed += f1 + f2;
-                total_removed += c1 + c2;
+                let (f, c) = crate::browser_cache::purge_quick_clean_browser_caches();
+                total_freed += f;
+                total_removed += c;
             }
             "recycle_bin" => {
                 let root = format!("{}:\\$Recycle.Bin", drive_letter);
@@ -1742,7 +1751,9 @@ pub async fn purge_specific_paths(paths: Vec<String>) -> Result<(u64, usize), St
         if p.exists() {
             if p.is_dir() {
                 let (f, c) = purge_dir_contents(&p);
-                let _ = std::fs::remove_dir_all(&p);
+                if !crate::browser_cache::is_protected_browser_cache_root(&p) {
+                    let _ = std::fs::remove_dir_all(&p);
+                }
                 freed += f;
                 count += c;
             } else if let Ok(meta) = p.metadata() {

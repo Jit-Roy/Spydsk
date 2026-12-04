@@ -202,3 +202,99 @@ pub struct SpaceSaverCompressResult {
     pub freed_bytes: u64,
     pub message: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowserCacheTarget {
+    pub id: String,
+    pub browser_id: String,
+    pub profile_dir: String,
+    pub profile_name: String,
+    pub category_key: String,
+    pub name: String,
+    pub description: String,
+    pub path: String,
+    pub paths: Vec<String>,
+    pub tier: String,
+    pub size_bytes: u64,
+    pub eligible_size_bytes: u64,
+    pub file_count: usize,
+    pub eligible_file_count: usize,
+    pub is_selected: bool,
+    pub can_delete: bool,
+    pub can_compress: bool,
+    pub is_stale_crx_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowserProfileSummary {
+    pub browser_id: String,
+    pub profile_dir: String,
+    pub display_name: String,
+    pub account_hint: String,
+    pub last_active_unix: u64,
+    pub is_orphaned: bool,
+    pub is_stale: bool,
+    pub total_bytes: u64,
+    pub safe_cache_bytes: u64,
+    pub caution_bytes: u64,
+    pub site_data_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowserOriginHog {
+    pub id: String,
+    pub browser_id: String,
+    pub profile_dir: String,
+    pub profile_name: String,
+    pub origin: String,
+    pub storage_type: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub file_count: usize,
+    pub is_safe_cache: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowserInstanceInfo {
+    pub browser_id: String,
+    pub browser_name: String,
+    pub user_data_path: String,
+    pub total_bytes: u64,
+    pub safe_cache_bytes: u64,
+    pub caution_bytes: u64,
+    pub site_data_bytes: u64,
+    pub total_files: usize,
+    pub running_process_count: usize,
+    pub profiles: Vec<BrowserProfileSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowserCacheScanResult {
+    pub browsers: Vec<BrowserInstanceInfo>,
+    pub targets: Vec<BrowserCacheTarget>,
+    pub origin_hogs: Vec<BrowserOriginHog>,
+    pub total_user_data_bytes: u64,
+    pub total_safe_cache_bytes: u64,
+    pub total_eligible_safe_bytes: u64,
+    pub total_caution_bytes: u64,
+    pub total_site_data_bytes: u64,
+    pub retention_days: u32,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowserCachePurgeResult {
+    pub freed_bytes: u64,
+    pub removed_files: usize,
+    pub skipped_locked_files: usize,
+    pub skipped_locked_bytes: u64,
+    pub running_process_count: usize,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowserProcessActionResult {
+    pub closed: bool,
+    pub remaining_processes: usize,
+    pub message: String,
+}

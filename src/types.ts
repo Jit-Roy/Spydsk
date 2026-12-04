@@ -1,4 +1,4 @@
-export type AppMode = 'explorer' | 'quick_clean' | 'dev_clean' | 'duplicates' | 'deep_clean' | 'space_saver' | 'settings';
+export type AppMode = 'explorer' | 'quick_clean' | 'browser_cache' | 'dev_clean' | 'duplicates' | 'deep_clean' | 'space_saver' | 'settings';
 export type CategoryFilterType = 'All' | 'Images' | 'Videos' | 'Zip' | 'Documents' | 'Others';
 
 export interface AppSettings {
@@ -192,5 +192,96 @@ export interface SpaceSaverCompressResult {
   original_bytes: number;
   final_bytes: number;
   freed_bytes: number;
+  message: string;
+}
+
+export type BrowserCacheTier = 'safe' | 'caution' | 'site_data';
+
+export interface BrowserCacheTarget {
+  id: string;
+  browser_id: string;
+  profile_dir: string;
+  profile_name: string;
+  category_key: string;
+  name: string;
+  description: string;
+  path: string;
+  paths: string[];
+  tier: BrowserCacheTier;
+  size_bytes: number;
+  eligible_size_bytes: number;
+  file_count: number;
+  eligible_file_count: number;
+  is_selected: boolean;
+  can_delete: boolean;
+  can_compress: boolean;
+  is_stale_crx_only: boolean;
+}
+
+export interface BrowserProfileSummary {
+  browser_id: string;
+  profile_dir: string;
+  display_name: string;
+  account_hint: string;
+  last_active_unix: number;
+  is_orphaned: boolean;
+  is_stale: boolean;
+  total_bytes: number;
+  safe_cache_bytes: number;
+  caution_bytes: number;
+  site_data_bytes: number;
+}
+
+export interface BrowserOriginHog {
+  id: string;
+  browser_id: string;
+  profile_dir: string;
+  profile_name: string;
+  origin: string;
+  storage_type: string;
+  path: string;
+  size_bytes: number;
+  file_count: number;
+  is_safe_cache: boolean;
+}
+
+export interface BrowserInstanceInfo {
+  browser_id: string;
+  browser_name: string;
+  user_data_path: string;
+  total_bytes: number;
+  safe_cache_bytes: number;
+  caution_bytes: number;
+  site_data_bytes: number;
+  total_files: number;
+  running_process_count: number;
+  profiles: BrowserProfileSummary[];
+}
+
+export interface BrowserCacheScanResult {
+  browsers: BrowserInstanceInfo[];
+  targets: BrowserCacheTarget[];
+  origin_hogs: BrowserOriginHog[];
+  total_user_data_bytes: number;
+  total_safe_cache_bytes: number;
+  total_eligible_safe_bytes: number;
+  total_caution_bytes: number;
+  total_site_data_bytes: number;
+  retention_days: number;
+  elapsed_ms: number;
+}
+
+export interface BrowserCachePurgeResult {
+  freed_bytes: number;
+  removed_files: number;
+  skipped_locked_files: number;
+  skipped_locked_bytes: number;
+  running_process_count: number;
+  message: string;
+}
+
+export interface BrowserProcessActionResult {
+  closed: boolean;
+  remaining_processes: number;
   message: string;
 }

@@ -9,6 +9,7 @@ import {
   HardDrive,
   ChevronDown,
   Settings,
+  Globe,
 } from 'lucide-react';
 import { DriveInfo, AppMode } from '../types';
 import { formatBytes } from '../utils';
@@ -42,6 +43,11 @@ export const StorageSidebar: React.FC<StorageSidebarProps> = ({
       key: 'quick_clean',
       label: 'Quick Clean',
       icon: <Sparkles size={16} />,
+    },
+    {
+      key: 'browser_cache',
+      label: 'Browser Cache',
+      icon: <Globe size={16} />,
     },
     {
       key: 'dev_clean',

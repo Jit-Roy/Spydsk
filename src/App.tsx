@@ -20,6 +20,7 @@ import { StorageSidebar } from './components/StorageSidebar';
 import { RightSidebar } from './components/RightSidebar';
 import { MainContentView } from './components/MainContentView';
 import { SettingsView } from './components/SettingsView';
+import { BrowserCacheView } from './components/BrowserCacheView';
 import {
   DriveInfo,
   ScanProgress,
@@ -33,6 +34,10 @@ import {
   SpaceSaverResult,
   SpaceSaverCompressOptions,
   SpaceSaverCompressResult,
+  BrowserCacheScanResult,
+  BrowserCacheTarget,
+  BrowserCachePurgeResult,
+  BrowserProcessActionResult,
   AppSettings,
   DEFAULT_SETTINGS,
 } from './types';
@@ -81,6 +86,16 @@ export const App: React.FC = () => {
   const [spaceSaverRemoveOriginal, setSpaceSaverRemoveOriginal] = useState<boolean>(true);
   const [isCompressing, setIsCompressing] = useState<boolean>(false);
   const [compressSuccessMsg, setCompressSuccessMsg] = useState<string | null>(null);
+
+  // Browser Cache Manager state
+  const [browserCacheResult, setBrowserCacheResult] = useState<BrowserCacheScanResult | null>(null);
+  const [browserRetentionDays, setBrowserRetentionDays] = useState<number>(0);
+  const [selectedBrowserTargets, setSelectedBrowserTargets] = useState<{ [id: string]: boolean }>({});
+  const [selectedBrowserOrigins, setSelectedBrowserOrigins] = useState<{ [path: string]: boolean }>({});
+  const [isBrowserPurging, setIsBrowserPurging] = useState<boolean>(false);
+  const [isBrowserCompressing, setIsBrowserCompressing] = useState<boolean>(false);
+  const [closingBrowserId, setClosingBrowserId] = useState<string | null>(null);
+  const [browserPurgeMsg, setBrowserPurgeMsg] = useState<string | null>(null);
 
   // Granular Category Child & Expansion state across cleaning views
   const [expandedCategories, setExpandedCategories] = useState<{ [id: string]: boolean }>({});
@@ -142,6 +157,22 @@ export const App: React.FC = () => {
     [settings.protectedPaths]
   );
 
+  const runBrowserCacheScan = useCallback(async (retentionDays: number) => {
+    setIsScanning(true);
+    try {
+      const result: BrowserCacheScanResult = await invoke('browser_cache_scan', {
+        retentionDays,
+      });
+      setBrowserCacheResult(result);
+      setSelectedBrowserTargets({});
+      setSelectedBrowserOrigins({});
+    } catch (err) {
+      console.error('Browser cache scan error:', err);
+    } finally {
+      setIsScanning(false);
+    }
+  }, []);
+
   // Mode-Aware Scanning Trigger
   const handleStartScan = useCallback(async (target?: string | React.MouseEvent) => {
     if (isScanning) return;
@@ -188,6 +219,9 @@ export const App: React.FC = () => {
       } finally {
         setIsScanning(false);
       }
+    } else if (activeMode === 'browser_cache') {
+      setBrowserPurgeMsg(null);
+      await runBrowserCacheScan(browserRetentionDays);
     } else if (activeMode === 'deep_clean') {
       setIsScanning(true);
       setDeepPurgeSuccessMsg(null);
@@ -237,7 +271,7 @@ export const App: React.FC = () => {
         setIsScanning(false);
       }
     }
-  }, [isScanning, selectedPath, activeMode, settings.skipJunctions, settings.minFileSizeKb, settings.protectedPaths]);
+  }, [isScanning, selectedPath, activeMode, settings.skipJunctions, settings.minFileSizeKb, settings.protectedPaths, browserRetentionDays, runBrowserCacheScan]);
 
   // Load drives on mount (runs strictly once)
   useEffect(() => {
@@ -275,7 +309,10 @@ export const App: React.FC = () => {
     if (nextState && !categoryChildren[key] && path) {
       setLoadingChildren((prev) => ({ ...prev, [key]: true }));
       try {
-        const children: CategoryChildItem[] = await invoke('list_category_children', { path });
+        const children: CategoryChildItem[] =
+          key === 'browser_cache'
+            ? await invoke('list_quick_clean_browser_cache_children')
+            : await invoke('list_category_children', { path });
         setCategoryChildren((prev) => ({ ...prev, [key]: children }));
       } catch (err) {
         console.error('Failed to list children for', path, err);
@@ -618,6 +655,8 @@ export const App: React.FC = () => {
           handleStartScan();
         } else if (activeMode === 'quick_clean' && quickCleanResult === null) {
           handleStartScan();
+        } else if (activeMode === 'browser_cache' && browserCacheResult === null) {
+          handleStartScan();
         } else if (activeMode === 'deep_clean' && deepCleanResult === null) {
           handleStartScan();
         } else if (activeMode === 'dev_clean' && devCleanResult === null) {
@@ -637,6 +676,7 @@ export const App: React.FC = () => {
     summary,
     activeMode,
     quickCleanResult,
+    browserCacheResult,
     deepCleanResult,
     devCleanResult,
     duplicateResult,
@@ -793,6 +833,132 @@ export const App: React.FC = () => {
       setCompressSuccessMsg('Failed to compress selected items. Please check folder permissions.');
     } finally {
       setIsCompressing(false);
+    }
+  };
+
+  // Browser Cache handlers
+  const handleChangeBrowserRetentionDays = async (days: number) => {
+    setBrowserRetentionDays(days);
+    setBrowserPurgeMsg(null);
+    await runBrowserCacheScan(days);
+  };
+
+  const handleToggleBrowserTarget = (target: BrowserCacheTarget) => {
+    if (!target.can_delete) return;
+    const sz = browserRetentionDays > 0 ? target.eligible_size_bytes : target.size_bytes;
+    if (sz === 0) return;
+    setSelectedBrowserTargets((prev) => ({
+      ...prev,
+      [target.id]: !prev[target.id],
+    }));
+  };
+
+  const handleSetBrowserTargetIds = (ids: string[], selected: boolean) => {
+    setSelectedBrowserTargets((prev) => {
+      const next = { ...prev };
+      ids.forEach((id) => {
+        if (selected) {
+          next[id] = true;
+        } else {
+          delete next[id];
+        }
+      });
+      return next;
+    });
+  };
+
+  const handleToggleBrowserOrigin = (path: string) => {
+    setSelectedBrowserOrigins((prev) => ({
+      ...prev,
+      [path]: !prev[path],
+    }));
+  };
+
+  const handlePurgeSelectedBrowserTargets = async (paths: string[]) => {
+    if (!browserCacheResult || isBrowserPurging || paths.length === 0) return;
+
+    setIsBrowserPurging(true);
+    setBrowserPurgeMsg(null);
+    try {
+      const res: BrowserCachePurgeResult = await invoke('browser_cache_purge', {
+        paths,
+        retentionDays: browserRetentionDays,
+        removeOriginDirs: false,
+      });
+      const freedTxt = formatBytes(res.freed_bytes);
+      const lockedTxt =
+        res.skipped_locked_files > 0
+          ? ` • Skipped ${res.skipped_locked_files} locked files (${formatBytes(res.skipped_locked_bytes)})`
+          : '';
+      setBrowserPurgeMsg(`Freed ${freedTxt} (${res.removed_files.toLocaleString()} files)${lockedTxt}`);
+      await runBrowserCacheScan(browserRetentionDays);
+    } catch (err) {
+      console.error('Browser cache purge error:', err);
+      setBrowserPurgeMsg('Failed to purge selected browser caches.');
+    } finally {
+      setIsBrowserPurging(false);
+    }
+  };
+
+  const handlePurgeSelectedBrowserOrigins = async (paths: string[]) => {
+    if (!browserCacheResult || isBrowserPurging || paths.length === 0) return;
+
+    setIsBrowserPurging(true);
+    setBrowserPurgeMsg(null);
+    try {
+      const res: BrowserCachePurgeResult = await invoke('browser_cache_purge', {
+        paths,
+        retentionDays: 0,
+        removeOriginDirs: true,
+      });
+      const freedTxt = formatBytes(res.freed_bytes);
+      const lockedTxt =
+        res.skipped_locked_files > 0
+          ? ` • Skipped ${res.skipped_locked_files} locked files (${formatBytes(res.skipped_locked_bytes)})`
+          : '';
+      setBrowserPurgeMsg(`Cleared ${freedTxt} across selected site origins${lockedTxt}`);
+      await runBrowserCacheScan(browserRetentionDays);
+    } catch (err) {
+      console.error('Browser origin purge error:', err);
+      setBrowserPurgeMsg('Failed to clear selected site origins.');
+    } finally {
+      setIsBrowserPurging(false);
+    }
+  };
+
+  const handleCompressBrowserPaths = async (paths: string[]) => {
+    if (isBrowserCompressing || paths.length === 0) return;
+    setIsBrowserCompressing(true);
+    setBrowserPurgeMsg(null);
+    try {
+      const [, , msg]: [number, number, string] = await invoke('browser_cache_compress', {
+        paths,
+      });
+      setBrowserPurgeMsg(msg);
+      await runBrowserCacheScan(browserRetentionDays);
+    } catch (err) {
+      console.error('Browser cache compress error:', err);
+      setBrowserPurgeMsg('Failed to apply NTFS compression.');
+    } finally {
+      setIsBrowserCompressing(false);
+    }
+  };
+
+  const handleCloseBrowserGracefully = async (browserId: string) => {
+    if (closingBrowserId) return;
+    setClosingBrowserId(browserId);
+    setBrowserPurgeMsg(null);
+    try {
+      const res: BrowserProcessActionResult = await invoke('close_browser_gracefully', {
+        browserId,
+      });
+      setBrowserPurgeMsg(res.message);
+      await runBrowserCacheScan(browserRetentionDays);
+    } catch (err) {
+      console.error('Close browser error:', err);
+      setBrowserPurgeMsg('Failed to send close signal to browser.');
+    } finally {
+      setClosingBrowserId(null);
     }
   };
 
@@ -977,6 +1143,30 @@ export const App: React.FC = () => {
               </div>
             )}
           </div>
+        );
+
+      case 'browser_cache':
+        return (
+          <BrowserCacheView
+            result={browserCacheResult}
+            isScanning={isScanning}
+            retentionDays={browserRetentionDays}
+            onChangeRetentionDays={handleChangeBrowserRetentionDays}
+            onStartScan={handleStartScan}
+            selectedTargetIds={selectedBrowserTargets}
+            onToggleTarget={handleToggleBrowserTarget}
+            onSetTargetIds={handleSetBrowserTargetIds}
+            selectedOriginPaths={selectedBrowserOrigins}
+            onToggleOrigin={handleToggleBrowserOrigin}
+            isPurging={isBrowserPurging}
+            isCompressing={isBrowserCompressing}
+            closingBrowserId={closingBrowserId}
+            purgeResultMsg={browserPurgeMsg}
+            onPurgeSelectedTargets={handlePurgeSelectedBrowserTargets}
+            onPurgeSelectedOrigins={handlePurgeSelectedBrowserOrigins}
+            onCompressPaths={handleCompressBrowserPaths}
+            onCloseBrowser={handleCloseBrowserGracefully}
+          />
         );
 
       case 'dev_clean':

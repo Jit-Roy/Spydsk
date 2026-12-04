@@ -1,9 +1,11 @@
+pub mod browser_cache;
 pub mod commands;
 pub mod fast_scanner;
 pub mod models;
 pub mod treemap;
 pub mod windows_drives;
 
+use browser_cache::*;
 use commands::*;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -40,6 +42,11 @@ pub fn run() {
             space_saver_scan,
             space_saver_compress,
             pick_folder,
+            browser_cache_scan,
+            browser_cache_purge,
+            browser_cache_compress,
+            close_browser_gracefully,
+            list_quick_clean_browser_cache_children,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Spydsk application");
