@@ -573,11 +573,13 @@ pub fn window_maximize(window: tauri::Window) {
         } else {
             let _ = window.maximize();
         }
+        crate::window_state::capture_and_persist_window(&window, true);
     }
 }
 
 #[tauri::command]
 pub fn window_close(window: tauri::Window) {
+    crate::window_state::capture_and_persist_window(&window, true);
     let _ = window.close();
 }
 

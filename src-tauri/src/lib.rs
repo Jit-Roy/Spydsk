@@ -3,16 +3,26 @@ pub mod commands;
 pub mod fast_scanner;
 pub mod models;
 pub mod treemap;
+pub mod window_state;
 pub mod windows_drives;
 
 use browser_cache::*;
 use commands::*;
+use window_state::*;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState::new())
+        .manage(WindowStateManager::new())
         .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            restore_main_window_state(app.handle());
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            handle_window_event(window, event);
+        })
         .invoke_handler(tauri::generate_handler![
             get_drives,
             start_scan,
@@ -47,6 +57,8 @@ pub fn run() {
             browser_cache_compress,
             close_browser_gracefully,
             list_quick_clean_browser_cache_children,
+            get_window_state_info,
+            set_window_draggable,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Spydsk application");

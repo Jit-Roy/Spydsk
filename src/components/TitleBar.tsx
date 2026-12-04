@@ -6,10 +6,20 @@ import appLogo from '../assets/logo.svg';
 
 export const TitleBar: React.FC = () => {
   const [isMaximized, setIsMaximized] = useState(false);
+  const [isDraggable, setIsDraggable] = useState(true);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
-    const checkMaximized = async () => {
+    const initTitleBar = async () => {
+      try {
+        const persisted = await invoke<{ draggable: boolean; maximized: boolean }>(
+          'get_window_state_info'
+        );
+        setIsDraggable(persisted.draggable);
+        setIsMaximized(persisted.maximized);
+      } catch {
+        // Fallback to live window check below
+      }
       try {
         const appWindow = getCurrentWindow();
         setIsMaximized(await appWindow.isMaximized());
@@ -20,7 +30,7 @@ export const TitleBar: React.FC = () => {
         console.error('Failed to listen to window resize:', err);
       }
     };
-    checkMaximized();
+    initTitleBar();
     return () => {
       if (unlisten) unlisten();
     };
@@ -55,11 +65,18 @@ export const TitleBar: React.FC = () => {
     }
   };
 
+  const dragAttr = isDraggable ? '' : 'false';
+
   return (
-    <header className="custom-titlebar" data-tauri-drag-region>
+    <header className="custom-titlebar" data-tauri-drag-region={dragAttr}>
       {/* Draggable Area with App Logo */}
-      <div className="titlebar-left" data-tauri-drag-region>
-        <img src={appLogo} alt="Spydsk" className="titlebar-app-icon" data-tauri-drag-region />
+      <div className="titlebar-left" data-tauri-drag-region={dragAttr}>
+        <img
+          src={appLogo}
+          alt="Spydsk"
+          className="titlebar-app-icon"
+          data-tauri-drag-region={dragAttr}
+        />
       </div>
 
       {/* Right Controls: Native Window Controls (Min, Max, Close) */}
