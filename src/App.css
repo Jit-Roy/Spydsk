@@ -64,7 +64,6 @@ body,
 .titlebar-app-icon {
   width: 22px;
   height: 22px;
-  border-radius: 5px;
   pointer-events: none;
 }
 
@@ -84,7 +83,7 @@ body,
   margin: 0;
   padding: 0;
   gap: 0;
-  flex: 1;
+  flex: 0 0 auto;
   justify-content: flex-end;
   -webkit-app-region: no-drag;
 }

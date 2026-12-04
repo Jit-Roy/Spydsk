@@ -55,24 +55,10 @@ export const TitleBar: React.FC = () => {
     }
   };
 
-  const handleTitleBarDoubleClick = async () => {
-    try {
-      await invoke('window_maximize');
-      const appWindow = getCurrentWindow();
-      setIsMaximized(await appWindow.isMaximized());
-    } catch (err) {
-      console.error('Titlebar double click failed:', err);
-    }
-  };
-
   return (
-    <header className="custom-titlebar">
+    <header className="custom-titlebar" data-tauri-drag-region>
       {/* Draggable Area with App Logo */}
-      <div
-        className="titlebar-left"
-        data-tauri-drag-region
-        onDoubleClick={handleTitleBarDoubleClick}
-      >
+      <div className="titlebar-left" data-tauri-drag-region>
         <img src={appLogo} alt="Spydsk" className="titlebar-app-icon" data-tauri-drag-region />
       </div>
 

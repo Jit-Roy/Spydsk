@@ -1,18 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="72 72 368 368" width="512" height="512">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#111827"/>
-      <stop offset="1" stop-color="#0B1220"/>
-    </linearGradient>
     <linearGradient id="shine" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0" stop-color="#fff" stop-opacity="0.28"/>
       <stop offset="1" stop-color="#fff" stop-opacity="0"/>
     </linearGradient>
-    <clipPath id="disk"><circle cx="256" cy="256" r="172"/></clipPath>
+    <mask id="disk-hole">
+      <rect x="72" y="72" width="368" height="368" fill="#000"/>
+      <circle cx="256" cy="256" r="172" fill="#fff"/>
+      <circle cx="256" cy="256" r="44" fill="#000"/>
+    </mask>
   </defs>
-  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
-  <circle cx="256" cy="256" r="190" fill="none" stroke="#1F2A44" stroke-width="2"/>
-  <g clip-path="url(#disk)">
+  <g mask="url(#disk-hole)">
     <g id="tiles">
       <rect x="86"  y="86"  width="170" height="200" rx="10" fill="#22D3EE"/>
       <rect x="86"  y="292" width="170" height="134" rx="10" fill="#3B82F6"/>
@@ -25,6 +23,6 @@
     <rect x="80" y="80" width="352" height="352" fill="url(#shine)"/>
   </g>
   <circle cx="256" cy="256" r="172" fill="none" stroke="#E5E7EB" stroke-opacity="0.55" stroke-width="5"/>
-  <circle cx="256" cy="256" r="44" fill="#0B1220" stroke="#E5E7EB" stroke-opacity="0.55" stroke-width="5"/>
+  <circle cx="256" cy="256" r="44" fill="none" stroke="#E5E7EB" stroke-opacity="0.55" stroke-width="5"/>
   <circle cx="256" cy="256" r="14" fill="#22D3EE"/>
 </svg>
