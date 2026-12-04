@@ -38,6 +38,7 @@ pub struct WindowStateManager {
     pub state: Arc<Mutex<PersistedWindowState>>,
     pub last_disk_save: Arc<Mutex<Instant>>,
     pub is_restoring: Arc<AtomicBool>,
+    pub has_shown: Arc<AtomicBool>,
 }
 
 impl WindowStateManager {
@@ -50,6 +51,7 @@ impl WindowStateManager {
                     .unwrap_or_else(Instant::now),
             )),
             is_restoring: Arc::new(AtomicBool::new(false)),
+            has_shown: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -118,12 +120,110 @@ fn is_rect_visible_on_monitors(
     })
 }
 
+#[cfg(windows)]
+fn query_hwnd_zoom_state(raw: *mut core::ffi::c_void) -> Option<(bool, bool)> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsWindow(hwnd: *mut core::ffi::c_void) -> i32;
+        fn IsIconic(hwnd: *mut core::ffi::c_void) -> i32;
+        fn IsZoomed(hwnd: *mut core::ffi::c_void) -> i32;
+    }
+
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: `IsWindow` validates that `raw` refers to a live Win32 window handle
+    // before reading minimized/maximized window flags.
+    unsafe {
+        if IsWindow(raw) == 0 {
+            return None;
+        }
+        Some((IsIconic(raw) != 0, IsZoomed(raw) != 0))
+    }
+}
+
+pub fn query_window_zoom_state(window: &Window) -> Option<(bool, bool)> {
+    #[cfg(windows)]
+    {
+        let hwnd = window.hwnd().ok()?;
+        return query_hwnd_zoom_state(hwnd.0);
+    }
+    #[cfg(not(windows))]
+    {
+        let is_minimized = window.is_minimized().ok()?;
+        let is_maximized = window.is_maximized().ok()?;
+        Some((is_minimized, is_maximized))
+    }
+}
+
+pub fn is_window_maximized(window: &Window) -> Option<bool> {
+    query_window_zoom_state(window).map(|(_, is_maximized)| is_maximized)
+}
+
+pub fn reveal_main_window_now(app: &AppHandle) {
+    let manager = app.state::<WindowStateManager>();
+    if manager.has_shown.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    let Some(window) = app.get_webview_window("main") else {
+        manager.is_restoring.store(false, Ordering::SeqCst);
+        return;
+    };
+
+    let target_maximized = manager.state.lock().map(|st| st.maximized).unwrap_or(false);
+    // Re-assert maximize while still hidden so `show()` presents directly maximized without
+    // flashing the unmaximized normal bounds on screen first.
+    if target_maximized {
+        let _ = window.maximize();
+    }
+
+    let _ = window.show();
+    if target_maximized {
+        #[cfg(windows)]
+        let already_maximized = window
+            .hwnd()
+            .ok()
+            .and_then(|h| query_hwnd_zoom_state(h.0))
+            .map(|(_, max)| max)
+            .unwrap_or_else(|| window.is_maximized().unwrap_or(false));
+        #[cfg(not(windows))]
+        let already_maximized = window.is_maximized().unwrap_or(false);
+
+        if !already_maximized {
+            let _ = window.maximize();
+        }
+    }
+    let _ = window.set_focus();
+
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(120));
+        let handle_for_main = app_handle.clone();
+        let _ = app_handle.run_on_main_thread(move || {
+            let manager = handle_for_main.state::<WindowStateManager>();
+            manager.is_restoring.store(false, Ordering::SeqCst);
+        });
+    });
+}
+
+#[tauri::command]
+pub fn reveal_main_window(app: AppHandle) {
+    let handle_for_main = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        reveal_main_window_now(&handle_for_main);
+    });
+}
+
 pub fn restore_main_window_state(app: &AppHandle) {
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
     let manager = app.state::<WindowStateManager>();
     manager.is_restoring.store(true, Ordering::SeqCst);
+    manager.has_shown.store(false, Ordering::SeqCst);
+
+    let mut should_maximize = false;
 
     if let Some(saved) = load_state_from_disk(app) {
         let valid_size = saved.width >= 300 && saved.height >= 200;
@@ -143,9 +243,7 @@ pub fn restore_main_window_state(app: &AppHandle) {
             *st = saved.clone();
         }
 
-        if saved.maximized {
-            let _ = window.maximize();
-        }
+        should_maximize = saved.maximized;
     } else {
         let _ = window.center();
         if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
@@ -164,9 +262,22 @@ pub fn restore_main_window_state(app: &AppHandle) {
         }
     }
 
-    let _ = window.show();
-    let _ = window.set_focus();
-    manager.is_restoring.store(false, Ordering::SeqCst);
+    // Apply `maximize()` while hidden so `tao` stores `WindowFlags::MAXIMIZED` and WebView
+    // computes full maximized viewport bounds before `reveal_main_window` makes it visible.
+    if should_maximize {
+        let _ = window.maximize();
+    }
+
+    // Safety fallback so the window still reveals cleanly even if the frontend fails to invoke
+    // `reveal_main_window` promptly.
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(650));
+        let handle_for_main = app_handle.clone();
+        let _ = app_handle.run_on_main_thread(move || {
+            reveal_main_window_now(&handle_for_main);
+        });
+    });
 }
 
 pub fn capture_and_persist_window(window: &Window, force_save: bool) {
@@ -181,8 +292,9 @@ pub fn capture_and_persist_window(window: &Window, force_save: bool) {
         return;
     }
 
-    let is_minimized = window.is_minimized().unwrap_or(false);
-    let is_maximized = window.is_maximized().unwrap_or(false);
+    let Some((is_minimized, is_maximized)) = query_window_zoom_state(window) else {
+        return;
+    };
 
     let (snapshot, state_changed) = {
         let Ok(mut st) = manager.state.lock() else {
@@ -242,9 +354,10 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
         WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
             capture_and_persist_window(window, false);
         }
-        WindowEvent::Focused(false) | WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed => {
+        WindowEvent::Focused(false) | WindowEvent::CloseRequested { .. } => {
             capture_and_persist_window(window, true);
         }
+        WindowEvent::Destroyed => {}
         _ => {}
     }
 }
@@ -274,4 +387,37 @@ pub fn set_window_draggable(app: AppHandle, draggable: bool) -> PersistedWindowS
     };
     save_state_to_disk(&app, &snapshot);
     snapshot
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persisted_window_state_preserves_maximized_roundtrip() {
+        let state = PersistedWindowState {
+            x: 152,
+            y: 222,
+            width: 1600,
+            height: 887,
+            maximized: true,
+            draggable: true,
+        };
+        let json = serde_json::to_string(&state).expect("serialize PersistedWindowState");
+        let parsed: PersistedWindowState =
+            serde_json::from_str(&json).expect("deserialize PersistedWindowState");
+        assert!(parsed.maximized);
+        assert_eq!(parsed.x, 152);
+        assert_eq!(parsed.y, 222);
+        assert_eq!(parsed.width, 1600);
+        assert_eq!(parsed.height, 887);
+        assert!(parsed.draggable);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn invalid_hwnd_zoom_query_returns_none_instead_of_false() {
+        assert_eq!(query_hwnd_zoom_state(core::ptr::null_mut()), None);
+        assert_eq!(query_hwnd_zoom_state((-1isize) as *mut core::ffi::c_void), None);
+    }
 }

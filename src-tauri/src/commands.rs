@@ -567,14 +567,17 @@ pub fn window_minimize(window: tauri::Window) {
 
 #[tauri::command]
 pub fn window_maximize(window: tauri::Window) {
-    if let Ok(is_max) = window.is_maximized() {
+    let win = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        let is_max = crate::window_state::is_window_maximized(&win)
+            .unwrap_or_else(|| win.is_maximized().unwrap_or(false));
         if is_max {
-            let _ = window.unmaximize();
+            let _ = win.unmaximize();
         } else {
-            let _ = window.maximize();
+            let _ = win.maximize();
         }
-        crate::window_state::capture_and_persist_window(&window, true);
-    }
+        crate::window_state::capture_and_persist_window(&win, true);
+    });
 }
 
 #[tauri::command]

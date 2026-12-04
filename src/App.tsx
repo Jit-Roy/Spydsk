@@ -275,6 +275,11 @@ export const App: React.FC = () => {
 
   // Load drives on mount (runs strictly once)
   useEffect(() => {
+    // Reveal the initially-hidden window right after React commits the first dark frame.
+    const revealTimer = window.setTimeout(() => {
+      invoke('reveal_main_window').catch(() => {});
+    }, 16);
+
     const initApp = async () => {
       try {
         const detectedDrives: DriveInfo[] = await invoke('get_drives');
@@ -298,6 +303,7 @@ export const App: React.FC = () => {
     });
 
     return () => {
+      window.clearTimeout(revealTimer);
       unlistenProgress.then((unlisten) => unlisten());
     };
   }, []);

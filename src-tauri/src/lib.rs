@@ -59,6 +59,7 @@ pub fn run() {
             list_quick_clean_browser_cache_children,
             get_window_state_info,
             set_window_draggable,
+            reveal_main_window,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Spydsk application");
