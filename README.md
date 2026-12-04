@@ -18,7 +18,7 @@
 
 </div>
 
-**Spydsk** is a Windows disk space analyzer and storage cleanup studio built with a multi-threaded Rust scanning engine and a dark monochrome Tauri v2 + React interface. It traverses drives quickly using native Win32 file enumeration APIs and provides interactive Tree and Flat File explorers, category and instant minimum-size cache filtering, Quick Clean, Dev Cleaner, Duplicate Finder, Deep Clean, and Space Saver (ZIP archival and native NTFS LZX compaction), along with Protected Paths safeguards and configurable decimal or binary IEC size units.
+**Spydsk** is a Windows disk space analyzer and storage cleanup studio built with a multi-threaded Rust scanning engine and a dark monochrome Tauri v2 + React interface. It traverses drives quickly using native Win32 file enumeration APIs and provides interactive Tree and Flat File explorers, category and instant minimum-size cache filtering, Quick Clean, multi-profile Browser Cache Cleaner (Chrome, Edge, Brave), Dev Cleaner, Duplicate Finder, Deep Clean, and Space Saver (ZIP archival and native NTFS LZX compaction), along with Protected Paths safeguards and configurable decimal or binary IEC size units.
 
 ---
 
@@ -26,7 +26,7 @@
 
 Download the prebuilt standalone executable directly and run `Spydsk.exe`:
 
-- **Direct Exe Download:** [Spydsk.exe (v1)](https://github.com/Jit-Roy/Spydsk/releases/download/v1/Spydsk.exe)
+- **Direct Exe Download:** [Spydsk.exe (v2)](https://github.com/Jit-Roy/Spydsk/releases/download/v2/Spydsk.exe)
 - **All Releases:** [GitHub Releases](https://github.com/Jit-Roy/Spydsk/releases)
 
 ## Running from Source

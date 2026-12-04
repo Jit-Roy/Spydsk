@@ -1,6 +1,6 @@
 [package]
 name = "spydsk"
-version = "0.1.0"
+version = "0.2.0"
 description = "Spydsk - Modern High-Performance Disk Space Analyzer"
 authors = ["you"]
 edition = "2021"

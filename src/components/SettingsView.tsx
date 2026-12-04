@@ -75,17 +75,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       const res = await fetch('https://api.github.com/repos/Jit-Roy/Spydsk/releases/latest');
       if (res.ok) {
         const data = await res.json();
-        const latestTag = data.tag_name || 'v0.1.0';
-        if (latestTag === 'v0.1.0' || latestTag === '0.1.0') {
-          setUpdateStatus('You are using the latest version (v0.1.0)');
+        const latestTag = data.tag_name || 'v2';
+        if (latestTag === 'v2' || latestTag === 'v0.2.0' || latestTag === '0.2.0') {
+          setUpdateStatus('You are using the latest version (v0.2.0)');
         } else {
           setUpdateStatus(`New release available: ${latestTag}`);
         }
       } else {
-        setUpdateStatus('You are running the latest build (v0.1.0)');
+        setUpdateStatus('You are running the latest build (v0.2.0)');
       }
     } catch {
-      setUpdateStatus('Spydsk is up to date (v0.1.0)');
+      setUpdateStatus('Spydsk is up to date (v0.2.0)');
     } finally {
       setCheckingUpdate(false);
     }
@@ -364,7 +364,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <div className="settings-app-info-left">
                   <div className="settings-app-title-group">
                     <span className="settings-app-name">Spydsk</span>
-                    <span className="settings-version-tag">v0.1.0 (Spydsk 64-bit)</span>
+                    <span className="settings-version-tag">v0.2.0 (Spydsk 64-bit)</span>
                   </div>
                   <span className="settings-app-desc">
                     Modern High-Performance Disk Space Analyzer, Cleaner &amp; Space Reducer for Windows 10 &amp; 11.
