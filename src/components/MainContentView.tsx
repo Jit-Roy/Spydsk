@@ -23,6 +23,7 @@ import {
   GitFork,
   Menu,
   Loader2,
+  RefreshCw,
 } from 'lucide-react';
 import { FileNodeDto, ScanProgress, CategoryFilterType, AppSettings } from '../types';
 import { formatBytes, formatDate } from '../utils';
@@ -169,7 +170,7 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
       setSelectedPathState(null);
       setSelectedNode(null);
     }
-  }, [rootId, selectedCategory, settings?.minFileSizeKb]);
+  }, [rootId, selectedPath, selectedCategory, settings?.minFileSizeKb]);
 
   // Flat files mode is ONLY active when user explicitly chooses File View
   const isFlatFilesMode = activeView === 'file';
@@ -200,7 +201,7 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
     };
 
     fetchFiles();
-  }, [selectedCategory, activeView, rootId, isFlatFilesMode, settings?.minFileSizeKb]);
+  }, [selectedCategory, activeView, rootId, selectedPath, isFlatFilesMode, settings?.minFileSizeKb]);
 
   const loadChildren = async (nodeId: number, isRoot = false) => {
     try {
@@ -795,8 +796,20 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
           )}
         </div>
 
-        {/* Right Side of Canvas Toolbar: Tree View / File View Switcher */}
+        {/* Right Side of Canvas Toolbar: Rescan + Tree View / File View Switcher */}
         <div className="toolbar-view-toggle">
+          {rootId !== null && (
+            <button
+              type="button"
+              className="view-toggle-pill rescan-toolbar-btn"
+              onClick={onStartScan}
+              disabled={isScanning}
+              title={`Rescan ${selectedPath}`}
+            >
+              <RefreshCw size={13} className={`view-icon ${isScanning ? 'spin-icon' : ''}`} />
+              <span>Rescan</span>
+            </button>
+          )}
           <div className="view-toggle-pill">
             <button
               type="button"

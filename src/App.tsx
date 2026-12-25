@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
@@ -104,6 +104,41 @@ export const App: React.FC = () => {
   const [selectedChildPaths, setSelectedChildPaths] = useState<{ [path: string]: boolean }>({});
   const [excludedChildPaths, setExcludedChildPaths] = useState<{ [path: string]: boolean }>({});
 
+  // Per-drive cached scan/cleaner UI snapshots so switching drives preserves previous data
+  interface DriveUiSnapshot {
+    summary: ScanSummary | null;
+    selectedCategory: CategoryFilterType;
+    quickCleanResult: QuickCleanResult | null;
+    selectedCleanCategories: { [id: string]: boolean };
+    purgeSuccessMsg: string | null;
+    deepCleanResult: QuickCleanResult | null;
+    selectedDeepCleanCategories: { [id: string]: boolean };
+    deepPurgeSuccessMsg: string | null;
+    devCleanResult: DevCleanResult | null;
+    selectedDevItems: { [path: string]: boolean };
+    devPurgeSuccessMsg: string | null;
+    duplicateResult: DuplicateFinderResult | null;
+    selectedDuplicateFiles: { [path: string]: boolean };
+    dupPurgeSuccessMsg: string | null;
+    collapsedDupGroups: { [groupId: string]: boolean };
+    spaceSaverResult: SpaceSaverResult | null;
+    selectedSpaceSaverItems: { [id: string]: boolean };
+    compressSuccessMsg: string | null;
+    expandedCategories: { [id: string]: boolean };
+    categoryChildren: { [id: string]: CategoryChildItem[] };
+    selectedChildPaths: { [path: string]: boolean };
+    excludedChildPaths: { [path: string]: boolean };
+  }
+
+  const normalizeDriveKey = (drivePath: string) => {
+    const trimmed = drivePath.trim().replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+    return trimmed.length === 2 && trimmed.endsWith(':') ? `${trimmed}\\` : trimmed;
+  };
+
+  const driveCacheRef = useRef<{ [key: string]: DriveUiSnapshot }>({});
+  const selectedPathRef = useRef<string>(selectedPath);
+  selectedPathRef.current = selectedPath;
+
   // User Settings state with localStorage persistence
   const [settings, setSettings] = useState<AppSettings>(() => {
     try {
@@ -201,7 +236,16 @@ export const App: React.FC = () => {
             protected_paths: settings.protectedPaths,
           },
         });
-        setSummary(result);
+        const scanKey = normalizeDriveKey(scanPath);
+        if (driveCacheRef.current[scanKey]) {
+          driveCacheRef.current[scanKey] = {
+            ...driveCacheRef.current[scanKey],
+            summary: result,
+          };
+        }
+        if (normalizeDriveKey(selectedPathRef.current) === scanKey) {
+          setSummary(result);
+        }
       } catch (err) {
         console.error('Scan error:', err);
       } finally {
@@ -699,28 +743,106 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('contextmenu', handleContextMenu);
   }, []);
 
-  const handleSelectDrive = (drivePath: string) => {
+  const handleSelectDrive = async (drivePath: string) => {
+    const prevKey = normalizeDriveKey(selectedPathRef.current);
+    const nextKey = normalizeDriveKey(drivePath);
+
+    if (prevKey === nextKey) {
+      setActiveMode('explorer');
+      return;
+    }
+
+    // Persist current drive's UI scan & cleaner state before switching
+    driveCacheRef.current[prevKey] = {
+      summary,
+      selectedCategory,
+      quickCleanResult,
+      selectedCleanCategories,
+      purgeSuccessMsg,
+      deepCleanResult,
+      selectedDeepCleanCategories,
+      deepPurgeSuccessMsg,
+      devCleanResult,
+      selectedDevItems,
+      devPurgeSuccessMsg,
+      duplicateResult,
+      selectedDuplicateFiles,
+      dupPurgeSuccessMsg,
+      collapsedDupGroups,
+      spaceSaverResult,
+      selectedSpaceSaverItems,
+      compressSuccessMsg,
+      expandedCategories,
+      categoryChildren,
+      selectedChildPaths,
+      excludedChildPaths,
+    };
+
+    const cached = driveCacheRef.current[nextKey];
     setSelectedPath(drivePath);
+    selectedPathRef.current = drivePath;
     setActiveMode('explorer');
-    setSummary(null);
     setProgress(null);
-    setSelectedCategory('All');
-    setQuickCleanResult(null);
-    setPurgeSuccessMsg(null);
-    setDeepCleanResult(null);
-    setDeepPurgeSuccessMsg(null);
-    setDevCleanResult(null);
-    setDevPurgeSuccessMsg(null);
-    setDuplicateResult(null);
-    setDupPurgeSuccessMsg(null);
-    setSpaceSaverResult(null);
-    setCompressSuccessMsg(null);
-    setSelectedSpaceSaverItems({});
-    setExpandedCategories({});
-    setCategoryChildren({});
     setLoadingChildren({});
-    setSelectedChildPaths({});
-    setExcludedChildPaths({});
+
+    if (cached) {
+      setSummary(cached.summary);
+      setSelectedCategory(cached.selectedCategory);
+      setQuickCleanResult(cached.quickCleanResult);
+      setSelectedCleanCategories(cached.selectedCleanCategories);
+      setPurgeSuccessMsg(cached.purgeSuccessMsg);
+      setDeepCleanResult(cached.deepCleanResult);
+      setSelectedDeepCleanCategories(cached.selectedDeepCleanCategories);
+      setDeepPurgeSuccessMsg(cached.deepPurgeSuccessMsg);
+      setDevCleanResult(cached.devCleanResult);
+      setSelectedDevItems(cached.selectedDevItems);
+      setDevPurgeSuccessMsg(cached.devPurgeSuccessMsg);
+      setDuplicateResult(cached.duplicateResult);
+      setSelectedDuplicateFiles(cached.selectedDuplicateFiles);
+      setDupPurgeSuccessMsg(cached.dupPurgeSuccessMsg);
+      setCollapsedDupGroups(cached.collapsedDupGroups);
+      setSpaceSaverResult(cached.spaceSaverResult);
+      setSelectedSpaceSaverItems(cached.selectedSpaceSaverItems);
+      setCompressSuccessMsg(cached.compressSuccessMsg);
+      setExpandedCategories(cached.expandedCategories);
+      setCategoryChildren(cached.categoryChildren);
+      setSelectedChildPaths(cached.selectedChildPaths);
+      setExcludedChildPaths(cached.excludedChildPaths);
+    } else {
+      setSummary(null);
+      setSelectedCategory('All');
+      setQuickCleanResult(null);
+      setSelectedCleanCategories({});
+      setPurgeSuccessMsg(null);
+      setDeepCleanResult(null);
+      setSelectedDeepCleanCategories({});
+      setDeepPurgeSuccessMsg(null);
+      setDevCleanResult(null);
+      setSelectedDevItems({});
+      setDevPurgeSuccessMsg(null);
+      setDuplicateResult(null);
+      setSelectedDuplicateFiles({});
+      setDupPurgeSuccessMsg(null);
+      setCollapsedDupGroups({});
+      setSpaceSaverResult(null);
+      setSelectedSpaceSaverItems({});
+      setCompressSuccessMsg(null);
+      setExpandedCategories({});
+      setCategoryChildren({});
+      setSelectedChildPaths({});
+      setExcludedChildPaths({});
+    }
+
+    try {
+      const backendSummary = await invoke<ScanSummary | null>('switch_active_drive', {
+        drive: drivePath,
+      });
+      if (normalizeDriveKey(selectedPathRef.current) === nextKey) {
+        setSummary(backendSummary);
+      }
+    } catch (err) {
+      console.error('Failed to switch active drive cache:', err);
+    }
   };
 
   const currentDrive = drives.find(

@@ -60,6 +60,7 @@ pub fn run() {
             get_window_state_info,
             set_window_draggable,
             reveal_main_window,
+            switch_active_drive,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Spydsk application");

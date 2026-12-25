@@ -19,21 +19,53 @@ use crate::windows_drives::list_drives;
 
 pub type CategoryCache = Arc<RwLock<std::collections::HashMap<String, (Vec<u64>, Vec<u32>)>>>;
 
-pub struct AppState {
+pub fn normalize_drive_key(path: &str) -> String {
+    let trimmed = path
+        .trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase();
+    if trimmed.is_empty() {
+        String::new()
+    } else if trimmed.len() == 2 && trimmed.ends_with(':') {
+        format!("{}\\", trimmed)
+    } else {
+        trimmed
+    }
+}
+
+#[derive(Clone)]
+pub struct DriveScanCache {
     pub scan_state: Arc<RwLock<ScanState>>,
+    pub summary: ScanSummary,
+    pub category_tree_cache: CategoryCache,
+}
+
+pub struct AppState {
+    pub drive_caches: Arc<RwLock<std::collections::HashMap<String, DriveScanCache>>>,
+    pub active_drive: Arc<RwLock<String>>,
     pub cancel_flag: Arc<AtomicBool>,
     pub is_scanning: Arc<AtomicBool>,
-    pub category_tree_cache: CategoryCache,
 }
 
 impl AppState {
     pub fn new() -> Self {
         Self {
-            scan_state: Arc::new(RwLock::new(ScanState::default())),
+            drive_caches: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            active_drive: Arc::new(RwLock::new("c:\\".to_string())),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             is_scanning: Arc::new(AtomicBool::new(false)),
-            category_tree_cache: Arc::new(RwLock::new(std::collections::HashMap::new())),
         }
+    }
+
+    pub fn active_cache(&self) -> Result<Option<DriveScanCache>, String> {
+        let active_key = self
+            .active_drive
+            .read()
+            .map(|k| k.clone())
+            .map_err(|e| e.to_string())?;
+        let caches = self.drive_caches.read().map_err(|e| e.to_string())?;
+        Ok(caches.get(&active_key).cloned())
     }
 }
 
@@ -46,6 +78,19 @@ impl Default for AppState {
 #[tauri::command]
 pub fn get_drives() -> Vec<DriveInfo> {
     list_drives()
+}
+
+#[tauri::command]
+pub fn switch_active_drive(
+    state: State<'_, AppState>,
+    drive: String,
+) -> Result<Option<ScanSummary>, String> {
+    let key = normalize_drive_key(&drive);
+    if let Ok(mut active) = state.active_drive.write() {
+        *active = key.clone();
+    }
+    let caches = state.drive_caches.read().map_err(|e| e.to_string())?;
+    Ok(caches.get(&key).map(|c| c.summary.clone()))
 }
 
 #[tauri::command]
@@ -62,7 +107,9 @@ pub async fn start_scan(
     state.cancel_flag.store(false, Ordering::SeqCst);
     let cancel_flag = Arc::clone(&state.cancel_flag);
     let is_scanning = Arc::clone(&state.is_scanning);
-    let scan_state_lock = Arc::clone(&state.scan_state);
+    let drive_caches = Arc::clone(&state.drive_caches);
+    let active_drive = Arc::clone(&state.active_drive);
+    let scan_key = normalize_drive_key(&path);
 
     let res = tauri::async_runtime::spawn_blocking(move || {
         let outcome = perform_scan(&app, path, cancel_flag, options);
@@ -79,8 +126,23 @@ pub async fn start_scan(
                     root_path: new_scan_state.root_path.clone(),
                 };
 
-                if let Ok(mut write_guard) = scan_state_lock.write() {
-                    *write_guard = new_scan_state;
+                let key = if scan_key.is_empty() {
+                    normalize_drive_key(&summary.root_path)
+                } else {
+                    scan_key
+                };
+
+                let entry = DriveScanCache {
+                    scan_state: Arc::new(RwLock::new(new_scan_state)),
+                    summary: summary.clone(),
+                    category_tree_cache: Arc::new(RwLock::new(std::collections::HashMap::new())),
+                };
+
+                if let Ok(mut caches) = drive_caches.write() {
+                    caches.insert(key.clone(), entry);
+                }
+                if let Ok(mut active) = active_drive.write() {
+                    *active = key;
                 }
 
                 Ok(summary)
@@ -89,10 +151,6 @@ pub async fn start_scan(
         }
     })
     .await;
-
-    if let Ok(mut cache) = state.category_tree_cache.write() {
-        cache.clear();
-    }
 
     match res {
         Ok(inner_res) => inner_res,
@@ -192,7 +250,10 @@ pub fn get_node_children(
     category: Option<String>,
     min_size_bytes: Option<u64>,
 ) -> Result<Vec<FileNodeDto>, String> {
-    let guard = state.scan_state.read().map_err(|e| e.to_string())?;
+    let Some(cache) = state.active_cache()? else {
+        return Ok(Vec::new());
+    };
+    let guard = cache.scan_state.read().map_err(|e| e.to_string())?;
     if guard.nodes.is_empty() {
         return Ok(Vec::new());
     }
@@ -238,13 +299,13 @@ pub fn get_node_children(
     let cat_key = format!("{}:{}", cat_param.to_lowercase(), min_size);
 
     let (filtered_sizes, filtered_counts) = {
-        let read_cache = state.category_tree_cache.read().map_err(|e| e.to_string())?;
+        let read_cache = cache.category_tree_cache.read().map_err(|e| e.to_string())?;
         if let Some(cached) = read_cache.get(&cat_key) {
             cached.clone()
         } else {
             drop(read_cache);
             let computed = compute_filtered_tree_stats(&guard.nodes, cat_param, min_size);
-            if let Ok(mut write_cache) = state.category_tree_cache.write() {
+            if let Ok(mut write_cache) = cache.category_tree_cache.write() {
                 write_cache.insert(cat_key, computed.clone());
             }
             computed
@@ -313,7 +374,10 @@ pub fn get_treemap_data(
     height: f64,
     max_depth: usize,
 ) -> Result<Vec<TreemapRect>, String> {
-    let guard = state.scan_state.read().map_err(|e| e.to_string())?;
+    let Some(cache) = state.active_cache()? else {
+        return Ok(Vec::new());
+    };
+    let guard = cache.scan_state.read().map_err(|e| e.to_string())?;
     if guard.nodes.is_empty() {
         return Ok(Vec::new());
     }
@@ -325,7 +389,10 @@ pub fn get_treemap_data(
 
 #[tauri::command]
 pub fn get_extension_stats(state: State<'_, AppState>) -> Result<Vec<ExtensionStat>, String> {
-    let guard = state.scan_state.read().map_err(|e| e.to_string())?;
+    let Some(cache) = state.active_cache()? else {
+        return Ok(Vec::new());
+    };
+    let guard = cache.scan_state.read().map_err(|e| e.to_string())?;
     Ok(guard.extension_stats.clone())
 }
 
@@ -337,7 +404,10 @@ pub fn get_files_by_filter(
     min_size_bytes: Option<u64>,
     limit: Option<usize>,
 ) -> Result<Vec<FileNodeDto>, String> {
-    let guard = state.scan_state.read().map_err(|e| e.to_string())?;
+    let Some(cache) = state.active_cache()? else {
+        return Ok(Vec::new());
+    };
+    let guard = cache.scan_state.read().map_err(|e| e.to_string())?;
     if guard.nodes.is_empty() {
         return Ok(Vec::new());
     }
