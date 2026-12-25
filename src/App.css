@@ -1624,9 +1624,10 @@ body,
 
 .clean-items-scroll {
   flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
   overflow-y: auto;
   padding: 10px 18px;
 }
@@ -1635,6 +1636,7 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-shrink: 0;
   height: 38px;
   min-height: 38px;
   max-height: 38px;
@@ -1964,11 +1966,14 @@ body,
 .dup-group-card {
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
   background-color: transparent;
   border: 1px solid #1c1c22;
   border-radius: 10px;
   overflow: hidden;
   transition: border-color 0.15s ease;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 110px;
 }
 
 .dup-group-card:hover {
@@ -1979,12 +1984,26 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-shrink: 0;
   height: 34px;
   min-height: 34px;
   padding: 0 14px;
   background-color: transparent;
   border-bottom: 1px solid #1c1c22;
   box-sizing: border-box;
+  cursor: pointer;
+  user-select: none;
+}
+
+.dup-group-header:hover {
+  background-color: #121216;
+}
+
+.dup-group-header-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
 
 .dup-group-filename {
@@ -2037,30 +2056,6 @@ body,
 .dup-file-row.selected-row .dup-file-size,
 .dup-file-row.selected-row .clean-file-icon {
   color: #ffffff !important;
-}
-
-.dup-group-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  height: 34px;
-  min-height: 34px;
-  padding: 0 14px;
-  background-color: transparent;
-  border-bottom: 1px solid #1c1c22;
-  box-sizing: border-box;
-  cursor: pointer;
-  user-select: none;
-}
-
-.dup-group-header:hover {
-  background-color: #121216;
-}
-
-.dup-group-header-left {
-  display: flex;
-  align-items: center;
-  gap: 6px;
 }
 
 .dup-file-info {
