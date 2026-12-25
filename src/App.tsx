@@ -14,6 +14,7 @@ import {
   ChevronDown,
   Folder,
   File,
+  RefreshCw,
 } from 'lucide-react';
 import { TitleBar } from './components/TitleBar';
 import { StorageSidebar } from './components/StorageSidebar';
@@ -1090,6 +1091,19 @@ export const App: React.FC = () => {
     }
   };
 
+  const renderToolRescanButton = (busy: boolean) => (
+    <button
+      type="button"
+      className="view-toggle-pill rescan-toolbar-btn"
+      disabled={isScanning || busy}
+      onClick={handleStartScan}
+      title={`Rescan ${selectedPath}`}
+    >
+      <RefreshCw size={13} className={`view-icon ${isScanning ? 'spin-icon' : ''}`} />
+      <span>Rescan</span>
+    </button>
+  );
+
   const renderToolView = () => {
     switch (activeMode) {
       case 'quick_clean':
@@ -1141,6 +1155,7 @@ export const App: React.FC = () => {
                     </span>
                   </div>
                   <div className="clean-topbar-right">
+                    {renderToolRescanButton(isPurging)}
                     <button
                       type="button"
                       className="clean-purge-btn"
@@ -1346,6 +1361,7 @@ export const App: React.FC = () => {
                     </span>
                   </div>
                   <div className="clean-topbar-right">
+                    {renderToolRescanButton(isDevPurging)}
                     <button
                       type="button"
                       className="clean-purge-btn"
@@ -1536,6 +1552,7 @@ export const App: React.FC = () => {
                     </span>
                   </div>
                   <div className="clean-topbar-right">
+                    {renderToolRescanButton(isDupPurging)}
                     <button
                       type="button"
                       className="clean-purge-btn"
@@ -1692,6 +1709,7 @@ export const App: React.FC = () => {
                     </span>
                   </div>
                   <div className="clean-topbar-right">
+                    {renderToolRescanButton(isDeepPurging)}
                     <button
                       type="button"
                       className="clean-purge-btn"
@@ -1910,6 +1928,8 @@ export const App: React.FC = () => {
                           <span>Recycle original</span>
                         </label>
                       )}
+
+                      {renderToolRescanButton(isCompressing)}
 
                       <button
                         type="button"

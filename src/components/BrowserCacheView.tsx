@@ -11,6 +11,7 @@ import {
   Power,
   X,
   Database,
+  RefreshCw,
 } from 'lucide-react';
 import {
   BrowserCacheScanResult,
@@ -532,11 +533,13 @@ export const BrowserCacheView: React.FC<BrowserCacheViewProps> = ({
 
             <button
               type="button"
-              className="browser-subtle-btn"
+              className="browser-subtle-btn browser-rescan-btn"
               disabled={isScanning}
               onClick={onStartScan}
+              title="Rescan browser caches"
             >
-              Rescan
+              <RefreshCw size={12} className={isScanning ? 'spin-icon' : ''} />
+              <span>Rescan</span>
             </button>
           </div>
         </div>

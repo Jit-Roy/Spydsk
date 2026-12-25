@@ -560,8 +560,10 @@ body,
 }
 
 .rescan-toolbar-btn {
-  padding: 0 12px;
-  gap: 6px;
+  min-width: 112px;
+  padding: 0 18px;
+  justify-content: center;
+  gap: 7px;
   color: #d4d4d8;
   font-size: 12.5px;
   font-weight: 500;
@@ -1487,6 +1489,7 @@ body,
 .clean-topbar-right {
   display: flex;
   align-items: center;
+  gap: 8px;
   flex-shrink: 0;
 }
 
@@ -3091,6 +3094,12 @@ body,
 .browser-subtle-btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+
+.browser-rescan-btn {
+  min-width: 102px;
+  padding: 0 16px;
+  gap: 6px;
 }
 
 .browser-message-banner {
