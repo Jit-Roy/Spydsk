@@ -26,7 +26,8 @@
 
 Download the prebuilt standalone executable directly and run `Spydsk.exe`:
 
-- **Direct Exe Download:** [Spydsk.exe (v2)](https://github.com/Jit-Roy/Spydsk/releases/download/v2/Spydsk.exe)
+- **Direct Exe Download:** [Spydsk.exe (v1)](https://github.com/Jit-Roy/Spydsk/releases/download/v1/Spydsk.exe)
+- **Portable Zip Download:** [Spydsk-v1-win64.zip](https://github.com/Jit-Roy/Spydsk/releases/download/v1/Spydsk-v1-win64.zip)
 - **All Releases:** [GitHub Releases](https://github.com/Jit-Roy/Spydsk/releases)
 
 ## Running from Source
