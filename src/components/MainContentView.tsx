@@ -102,6 +102,10 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
   // Search filter state beside "All" button
   const [searchFilter, setSearchFilter] = useState<string>('');
 
+  // Reliable click-pair tracking & in-flight load guard for Tree View expansion
+  const lastRowClickRef = useRef<{ key: string; time: number } | null>(null);
+  const loadingNodesRef = useRef<Set<number>>(new Set());
+
   // Close context menu & dropdown on outside click
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -149,6 +153,8 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
 
   // Load root children for Tree View (re-loads when rootId, selectedCategory, or settings.minFileSizeKb changes)
   useEffect(() => {
+    lastRowClickRef.current = null;
+    loadingNodesRef.current.clear();
     if (rootId !== null) {
       setExpanded({});
       setExpandedFileStacks({});
@@ -217,9 +223,10 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
     }
   };
 
-  const toggleExpandFolder = async (node: FileNodeDto, e: React.MouseEvent) => {
-    e.stopPropagation();
+  const toggleExpandFolder = async (node: FileNodeDto, e?: React.MouseEvent) => {
+    e?.stopPropagation();
     if (!node.is_dir) return;
+    if (loadingNodesRef.current.has(node.id)) return;
 
     const isCurrentlyExpanded = !!expanded[node.id];
     if (isCurrentlyExpanded) {
@@ -227,17 +234,53 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
     } else {
       setExpanded((prev) => ({ ...prev, [node.id]: true }));
       if (!childrenMap[node.id]) {
-        await loadChildren(node.id);
+        loadingNodesRef.current.add(node.id);
+        try {
+          await loadChildren(node.id);
+        } finally {
+          loadingNodesRef.current.delete(node.id);
+        }
       }
     }
   };
 
-  const toggleExpandFileStack = (parentId: number, e: React.MouseEvent) => {
-    e.stopPropagation();
+  const toggleExpandFileStack = (parentId: number, e?: React.MouseEvent) => {
+    e?.stopPropagation();
     setExpandedFileStacks((prev) => ({
       ...prev,
       [parentId]: !prev[parentId],
     }));
+  };
+
+  const handleDirRowClick = (dir: FileNodeDto, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setSelectedPathState(dir.path);
+    setSelectedNode(dir);
+
+    const now = performance.now();
+    const rowKey = `dir_${dir.id}`;
+    const prev = lastRowClickRef.current;
+    if (prev && prev.key === rowKey && now - prev.time <= 450) {
+      lastRowClickRef.current = null;
+      void toggleExpandFolder(dir, e);
+    } else {
+      lastRowClickRef.current = { key: rowKey, time: now };
+    }
+  };
+
+  const handleFileStackRowClick = (parentId: number, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setSelectedPathState(`stack_${parentId}`);
+
+    const now = performance.now();
+    const rowKey = `stack_${parentId}`;
+    const prev = lastRowClickRef.current;
+    if (prev && prev.key === rowKey && now - prev.time <= 450) {
+      lastRowClickRef.current = null;
+      toggleExpandFileStack(parentId, e);
+    } else {
+      lastRowClickRef.current = { key: rowKey, time: now };
+    }
   };
 
   const handleSort = (field: SortField) => {
@@ -400,16 +443,18 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
             <tr
               className={`data-row file-stack-row ${selectedPathState === `stack_${parentId}` ? 'selected-row' : ''
                 }`}
-              onClick={() => {
-                setSelectedPathState(`stack_${parentId}`);
-              }}
+              onClick={(e) => handleFileStackRowClick(parentId, e)}
             >
               <td className="col-name" style={{ paddingLeft: `${depth * 20 + 8}px` }}>
                 <div className="name-cell">
                   {/* Chevron Arrow Toggle */}
                   <button
                     className="chevron-btn"
-                    onClick={(e) => toggleExpandFileStack(parentId, e)}
+                    onClick={(e) => {
+                      lastRowClickRef.current = null;
+                      toggleExpandFileStack(parentId, e);
+                    }}
+                    onDoubleClick={(e) => e.stopPropagation()}
                     title={isStackExp ? 'Collapse files' : 'Expand files'}
                   >
                     {isStackExp ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
@@ -506,16 +551,19 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
             <React.Fragment key={dir.id}>
               <tr
                 className={`data-row dir-row ${isSelected ? 'selected-row' : ''}`}
-                onClick={(e) => handleRowClick(dir, e)}
+                onClick={(e) => handleDirRowClick(dir, e)}
                 onContextMenu={(e) => handleRowContextMenu(e, dir)}
-                onDoubleClick={(e) => toggleExpandFolder(dir, e)}
               >
                 <td className="col-name" style={{ paddingLeft: `${depth * 20 + 8}px` }}>
                   <div className="name-cell">
                     {/* Chevron Arrow Toggle */}
                     <button
                       className="chevron-btn"
-                      onClick={(e) => toggleExpandFolder(dir, e)}
+                      onClick={(e) => {
+                        lastRowClickRef.current = null;
+                        void toggleExpandFolder(dir, e);
+                      }}
+                      onDoubleClick={(e) => e.stopPropagation()}
                     >
                       {isExp ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
                     </button>
@@ -553,8 +601,20 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
 
               {/* Recursive Child Rows when folder expanded */}
               {isExp &&
-                children.length > 0 &&
-                renderTreeRows(filterVisibleNodes(children), depth + 1, dir.path, dir.size)}
+                childrenMap[dir.id] !== undefined &&
+                (filterVisibleNodes(children).length > 0 ? (
+                  renderTreeRows(filterVisibleNodes(children), depth + 1, dir.path, dir.size)
+                ) : (
+                  <tr className="data-row">
+                    <td
+                      colSpan={6}
+                      className="col-name dimmed-path"
+                      style={{ paddingLeft: `${(depth + 1) * 20 + 32}px`, fontStyle: 'italic' }}
+                    >
+                      {children.length > 0 ? '(Hidden or filtered items only)' : '(Empty folder)'}
+                    </td>
+                  </tr>
+                ))}
             </React.Fragment>
           );
         })}

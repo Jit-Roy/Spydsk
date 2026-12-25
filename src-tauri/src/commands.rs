@@ -488,18 +488,46 @@ pub fn delete_to_trash(path: String) -> Result<(), String> {
 pub fn open_file(path: String) -> Result<(), String> {
     #[cfg(windows)]
     {
-        use std::process::Command;
-        let p = std::path::Path::new(&path);
-        if p.is_dir() {
-            Command::new("explorer")
-                .arg(&path)
-                .spawn()
-                .map_err(|e| e.to_string())?;
-        } else {
-            Command::new("cmd")
-                .args(["/C", "start", "", &path])
-                .spawn()
-                .map_err(|e| e.to_string())?;
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut core::ffi::c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+
+        if !std::path::Path::new(&path).exists() {
+            return Err(format!("Path does not exist: {}", path));
+        }
+
+        let wide_op: Vec<u16> = std::ffi::OsStr::new("open")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let wide_path: Vec<u16> = std::ffi::OsStr::new(&path)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        // Launch directly through Windows Shell so files open in their default app
+        // without spawning an intermediate cmd.exe / Windows Terminal window.
+        let res = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                wide_op.as_ptr(),
+                wide_path.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1, // SW_SHOWNORMAL
+            )
+        };
+        if res <= 32 {
+            return Err(format!("Failed to open path (ShellExecuteW code {})", res));
         }
         Ok(())
     }
