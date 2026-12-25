@@ -36,3 +36,15 @@ export function formatDate(timestampSec: number): string {
     minute: '2-digit',
   });
 }
+
+export function handleHorizontalToolbarWheel(e: {
+  currentTarget: HTMLElement;
+  deltaY: number;
+  deltaX: number;
+}) {
+  const el = e.currentTarget;
+  if (el.scrollWidth <= el.clientWidth) return;
+  if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && e.deltaY !== 0) {
+    el.scrollLeft += e.deltaY;
+  }
+}

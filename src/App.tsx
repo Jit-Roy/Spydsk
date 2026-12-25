@@ -43,7 +43,7 @@ import {
   AppSettings,
   DEFAULT_SETTINGS,
 } from './types';
-import { formatBytes, setGlobalUnitFormat } from './utils';
+import { formatBytes, setGlobalUnitFormat, handleHorizontalToolbarWheel } from './utils';
 import './App.css';
 
 export const App: React.FC = () => {
@@ -1085,7 +1085,7 @@ export const App: React.FC = () => {
               </div>
             ) : (
               <div className="quick-clean-results">
-                <div className="clean-results-topbar">
+                <div className="clean-results-topbar" onWheel={handleHorizontalToolbarWheel}>
                   <div className="clean-topbar-left">
                     <span className="clean-total-badge">
                       <Sparkles size={14} />
@@ -1239,7 +1239,7 @@ export const App: React.FC = () => {
               </div>
             ) : (
               <div className="quick-clean-results">
-                <div className="clean-results-topbar">
+                <div className="clean-results-topbar" onWheel={handleHorizontalToolbarWheel}>
                   <div className="clean-topbar-left">
                     <span className="clean-total-badge">
                       <Terminal size={14} />
@@ -1375,7 +1375,7 @@ export const App: React.FC = () => {
               </div>
             ) : (
               <div className="quick-clean-results">
-                <div className="clean-results-topbar">
+                <div className="clean-results-topbar" onWheel={handleHorizontalToolbarWheel}>
                   <div className="clean-topbar-left">
                     <span className="clean-total-badge">
                       <Copy size={14} />
@@ -1532,7 +1532,7 @@ export const App: React.FC = () => {
               </div>
             ) : (
               <div className="quick-clean-results">
-                <div className="clean-results-topbar">
+                <div className="clean-results-topbar" onWheel={handleHorizontalToolbarWheel}>
                   <div className="clean-topbar-left">
                     <span className="clean-total-badge">
                       <Trash2 size={14} />
@@ -1670,7 +1670,7 @@ export const App: React.FC = () => {
               </div>
             ) : (
               <div className="quick-clean-results">
-                <div className="clean-results-topbar">
+                <div className="clean-results-topbar" onWheel={handleHorizontalToolbarWheel}>
                   <div className="clean-topbar-left">
                     <span className="clean-total-badge">
                       <Archive size={14} />

@@ -26,7 +26,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { FileNodeDto, ScanProgress, CategoryFilterType, AppSettings } from '../types';
-import { formatBytes, formatDate } from '../utils';
+import { formatBytes, formatDate, handleHorizontalToolbarWheel } from '../utils';
 
 interface MainContentViewProps {
   rootId: number | null;
@@ -94,6 +94,7 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
 
   // Filter dropdown state
   const [dropdownOpen, setDropdownOpen] = useState<boolean>(false);
+  const [dropdownPos, setDropdownPos] = useState<{ top: number; left: number } | null>(null);
   const dropdownRef = useRef<HTMLDivElement>(null);
 
   // Flat files state (for File View and Category filters)
@@ -676,13 +677,23 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
       }}
     >
       {/* Top Header Controls: Filter Dropdown on left, View Toggle on right */}
-      <div className="content-toolbar">
+      <div
+        className="content-toolbar"
+        onWheel={handleHorizontalToolbarWheel}
+        onScroll={() => setDropdownOpen(false)}
+      >
         {/* Left Side: Filter Dropdown & Search Bar */}
         <div className="toolbar-left-group">
           <div className="filter-dropdown-wrapper" ref={dropdownRef}>
             <button
               className="filter-dropdown-btn"
-              onClick={() => setDropdownOpen(!dropdownOpen)}
+              onClick={() => {
+                if (!dropdownOpen && dropdownRef.current) {
+                  const rect = dropdownRef.current.getBoundingClientRect();
+                  setDropdownPos({ top: rect.bottom + 5, left: rect.left });
+                }
+                setDropdownOpen(!dropdownOpen);
+              }}
               title="Filter files by type"
             >
               <div className="filter-dropdown-label-group">
@@ -694,8 +705,11 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
               </span>
             </button>
 
-            {dropdownOpen && (
-              <div className="filter-dropdown-menu">
+            {dropdownOpen && dropdownPos && (
+              <div
+                className="filter-dropdown-menu"
+                style={{ top: `${dropdownPos.top}px`, left: `${dropdownPos.left}px` }}
+              >
                 {categoryOptions.map((opt) => (
                   <div
                     key={opt.key}

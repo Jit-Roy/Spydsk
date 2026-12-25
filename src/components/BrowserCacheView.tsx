@@ -19,7 +19,7 @@ import {
   BrowserOriginHog,
   CategoryChildItem,
 } from '../types';
-import { formatBytes } from '../utils';
+import { formatBytes, handleHorizontalToolbarWheel } from '../utils';
 import { FolderCard } from './FolderCard';
 
 interface BrowserCacheViewProps {
@@ -387,7 +387,7 @@ export const BrowserCacheView: React.FC<BrowserCacheViewProps> = ({
     <div className="tool-view-container">
       <div className="quick-clean-results">
         {/* Topbar (Consistent with Quick Clean / Dev Cleaner / Deep Clean / Space Saver) */}
-        <div className="clean-results-topbar">
+        <div className="clean-results-topbar" onWheel={handleHorizontalToolbarWheel}>
           <div className="clean-topbar-left">
             <span className="clean-total-badge">
               <Globe size={14} />
@@ -448,7 +448,7 @@ export const BrowserCacheView: React.FC<BrowserCacheViewProps> = ({
         </div>
 
         {/* Transparent Browser Filter + Running Lock Strip */}
-        <div className="browser-status-strip">
+        <div className="browser-status-strip" onWheel={handleHorizontalToolbarWheel}>
           <div className="browser-filter-pills">
             <button
               type="button"
@@ -503,7 +503,7 @@ export const BrowserCacheView: React.FC<BrowserCacheViewProps> = ({
         </div>
 
         {/* Transparent 5-Stage Tabs Bar */}
-        <div className="browser-tabs-bar">
+        <div className="browser-tabs-bar" onWheel={handleHorizontalToolbarWheel}>
           <div className="browser-stage-tabs">
             <button
               type="button"
