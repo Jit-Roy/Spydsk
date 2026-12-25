@@ -689,7 +689,6 @@ export const App: React.FC = () => {
     const nextKey = normalizeDriveKey(drivePath);
 
     if (prevKey === nextKey) {
-      setActiveMode('explorer');
       return;
     }
 
@@ -722,7 +721,6 @@ export const App: React.FC = () => {
     const cached = driveCacheRef.current[nextKey];
     setSelectedPath(drivePath);
     selectedPathRef.current = drivePath;
-    setActiveMode('explorer');
     setProgress(null);
     setLoadingChildren({});
 
