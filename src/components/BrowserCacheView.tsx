@@ -1,11 +1,11 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import {
   Globe,
   Trash2,
   Loader2,
   CheckCircle2,
   AlertTriangle,
-  Folder,
   Archive,
   User,
   Power,
@@ -17,8 +17,10 @@ import {
   BrowserCacheScanResult,
   BrowserCacheTarget,
   BrowserOriginHog,
+  CategoryChildItem,
 } from '../types';
 import { formatBytes } from '../utils';
+import { FolderCard } from './FolderCard';
 
 interface BrowserCacheViewProps {
   result: BrowserCacheScanResult | null;
@@ -70,6 +72,37 @@ export const BrowserCacheView: React.FC<BrowserCacheViewProps> = ({
     profileDir: string;
     label: string;
   } | null>(null);
+  const [expandedTargets, setExpandedTargets] = useState<{ [id: string]: boolean }>({});
+  const [targetChildren, setTargetChildren] = useState<{ [id: string]: CategoryChildItem[] }>({});
+  const [loadingTargets, setLoadingTargets] = useState<{ [id: string]: boolean }>({});
+
+  useEffect(() => {
+    setExpandedTargets({});
+    setTargetChildren({});
+    setLoadingTargets({});
+  }, [result]);
+
+  const toggleExpandTarget = async (target: BrowserCacheTarget) => {
+    const nextState = !expandedTargets[target.id];
+    setExpandedTargets((prev) => ({ ...prev, [target.id]: nextState }));
+    if (nextState && !targetChildren[target.id] && target.paths.length > 0) {
+      setLoadingTargets((prev) => ({ ...prev, [target.id]: true }));
+      try {
+        const batches = await Promise.all(
+          target.paths.map((p) =>
+            invoke<CategoryChildItem[]>('list_category_children', { path: p }).catch(() => [])
+          )
+        );
+        const merged = batches
+          .flat()
+          .sort((a, b) => b.size_bytes - a.size_bytes)
+          .slice(0, 60);
+        setTargetChildren((prev) => ({ ...prev, [target.id]: merged }));
+      } finally {
+        setLoadingTargets((prev) => ({ ...prev, [target.id]: false }));
+      }
+    }
+  };
 
   const getDisplaySize = (t: BrowserCacheTarget) =>
     retentionDays > 0 ? t.eligible_size_bytes : t.size_bytes;
@@ -257,39 +290,51 @@ export const BrowserCacheView: React.FC<BrowserCacheViewProps> = ({
     const displaySize = getDisplaySize(t);
     const displayFiles = getDisplayFiles(t);
     const browserLabel = shortBrowserName(t.browser_id);
+    const canExpand = t.paths.length > 0 && displaySize > 0;
 
     return (
-      <div
+      <FolderCard
         key={t.id}
-        className={`clean-item-card ${isSelected ? 'selected-row' : ''} ${
-          !t.can_delete || displaySize === 0 ? 'browser-card-readonly' : ''
-        }`}
-        title={t.paths.join('\n')}
-        onClick={() => onToggleTarget(t)}
-      >
-        <div className="clean-item-left">
-          <Folder size={15} className="folder-icon" />
-          <div className="clean-item-info">
-            <div className="clean-item-title-row">
-              <span className="clean-item-name">{t.name}</span>
+        itemKey={`browser_target_${t.id}`}
+        title={t.name}
+        description={t.description}
+        tooltip={t.paths.join('\n')}
+        badges={
+          <>
+            <span className="clean-ratio-badge">
+              {browserLabel} · {t.profile_name}
+            </span>
+            {t.tier === 'caution' && <span className="clean-ratio-badge">Caution</span>}
+            {t.tier === 'site_data' && (
               <span className="clean-ratio-badge">
-                {browserLabel} · {t.profile_name}
+                {t.can_delete ? 'Site Data' : 'Read-Only'}
               </span>
-              {t.tier === 'caution' && (
-                <span className="clean-ratio-badge">Caution</span>
-              )}
-              {t.tier === 'site_data' && (
-                <span className="clean-ratio-badge">
-                  {t.can_delete ? 'Site Data' : 'Read-Only'}
-                </span>
-              )}
-            </div>
-            <span className="clean-item-desc">{t.description}</span>
-          </div>
-        </div>
-
-        <div className="clean-item-right">
-          {t.can_compress && (
+            )}
+          </>
+        }
+        sizeText={formatBytes(displaySize)}
+        subText={
+          retentionDays > 0 && displaySize < t.size_bytes
+            ? `of ${formatBytes(t.size_bytes)}`
+            : `${displayFiles.toLocaleString()} files`
+        }
+        isSelected={isSelected}
+        className={!t.can_delete || displaySize === 0 ? 'browser-card-readonly' : ''}
+        canExpand={canExpand}
+        reserveChevronSpace={true}
+        isExpanded={!!expandedTargets[t.id]}
+        isLoadingChildren={!!loadingTargets[t.id]}
+        loadingChildrenText="Scanning browser cache items..."
+        emptyChildrenText="No subfolders or items visible"
+        onSelect={() => onToggleTarget(t)}
+        onToggleExpand={() => void toggleExpandTarget(t)}
+        childrenItems={targetChildren[t.id] || []}
+        isChildSelected={() => isSelected}
+        onDoubleClickChild={(child) => {
+          void invoke('open_in_explorer', { path: child.path });
+        }}
+        rightActions={
+          t.can_compress ? (
             <button
               type="button"
               className="browser-inline-lzx-btn"
@@ -303,47 +348,38 @@ export const BrowserCacheView: React.FC<BrowserCacheViewProps> = ({
               <Archive size={11} />
               <span>LZX</span>
             </button>
-          )}
-          <span className="clean-item-size">{formatBytes(displaySize)}</span>
-          <span className="clean-item-files">
-            {retentionDays > 0 && displaySize < t.size_bytes
-              ? `of ${formatBytes(t.size_bytes)}`
-              : `${displayFiles.toLocaleString()} files`}
-          </span>
-        </div>
-      </div>
+          ) : undefined
+        }
+      />
     );
   };
 
   const renderOriginCard = (hog: BrowserOriginHog) => {
     const isSelected = !!selectedOriginPaths[hog.path];
     return (
-      <div
+      <FolderCard
         key={hog.id}
-        className={`clean-item-card ${isSelected ? 'selected-row' : ''}`}
-        title={hog.path}
-        onClick={() => onToggleOrigin(hog.path)}
-      >
-        <div className="clean-item-left">
-          <Globe size={15} className="clean-file-icon" />
-          <div className="clean-item-info">
-            <div className="clean-item-title-row">
-              <span className="clean-item-name">{hog.origin}</span>
-              <span className="clean-ratio-badge">
-                {shortBrowserName(hog.browser_id)} · {hog.profile_name}
-              </span>
-              <span className="clean-ratio-badge">
-                {hog.is_safe_cache ? 'SW Cache' : 'IndexedDB'}
-              </span>
-            </div>
-            <span className="clean-item-path">{hog.path}</span>
-          </div>
-        </div>
-        <div className="clean-item-right">
-          <span className="clean-item-size">{formatBytes(hog.size_bytes)}</span>
-          <span className="clean-item-files">{hog.file_count.toLocaleString()} files</span>
-        </div>
-      </div>
+        itemKey={`browser_origin_${hog.id}`}
+        title={hog.origin}
+        path={hog.path}
+        icon={<Globe size={15} className="clean-file-icon" />}
+        badges={
+          <>
+            <span className="clean-ratio-badge">
+              {shortBrowserName(hog.browser_id)} · {hog.profile_name}
+            </span>
+            <span className="clean-ratio-badge">
+              {hog.is_safe_cache ? 'SW Cache' : 'IndexedDB'}
+            </span>
+          </>
+        }
+        sizeText={formatBytes(hog.size_bytes)}
+        subText={`${hog.file_count.toLocaleString()} files`}
+        isSelected={isSelected}
+        canExpand={false}
+        reserveChevronSpace={false}
+        onSelect={() => onToggleOrigin(hog.path)}
+      />
     );
   };
 
@@ -612,11 +648,33 @@ export const BrowserCacheView: React.FC<BrowserCacheViewProps> = ({
               </div>
             ) : (
               allProfiles.map((prof) => (
-                <div
+                <FolderCard
                   key={`${prof.browser_id}_${prof.profile_dir}`}
-                  className="clean-item-card"
-                  title="Click to filter Safe Caches to this profile"
-                  onClick={() => {
+                  itemKey={`browser_profile_${prof.browser_id}_${prof.profile_dir}`}
+                  title={prof.display_name}
+                  tooltip="Click to filter Safe Caches to this profile"
+                  icon={<User size={15} className="clean-file-icon" />}
+                  badges={
+                    <>
+                      <span className="clean-ratio-badge">
+                        {prof.browserShortName} · {prof.profile_dir}
+                      </span>
+                      {prof.is_orphaned && <span className="clean-ratio-badge">Orphaned</span>}
+                      {!prof.is_orphaned && prof.is_stale && (
+                        <span className="clean-ratio-badge">Inactive 90d+</span>
+                      )}
+                    </>
+                  }
+                  description={`${prof.account_hint ? `${prof.account_hint} · ` : ''}${formatLastActive(
+                    prof.last_active_unix
+                  )} · Safe Cache: ${formatBytes(prof.safe_cache_bytes)} · Site Data: ${formatBytes(
+                    prof.site_data_bytes
+                  )}`}
+                  sizeText={formatBytes(prof.total_bytes)}
+                  subText="Inspect →"
+                  canExpand={false}
+                  reserveChevronSpace={false}
+                  onSelect={() => {
                     setProfileFilter({
                       browserId: prof.browser_id,
                       profileDir: prof.profile_dir,
@@ -624,35 +682,7 @@ export const BrowserCacheView: React.FC<BrowserCacheViewProps> = ({
                     });
                     setActiveStage('safe');
                   }}
-                >
-                  <div className="clean-item-left">
-                    <User size={15} className="clean-file-icon" />
-                    <div className="clean-item-info">
-                      <div className="clean-item-title-row">
-                        <span className="clean-item-name">{prof.display_name}</span>
-                        <span className="clean-ratio-badge">
-                          {prof.browserShortName} · {prof.profile_dir}
-                        </span>
-                        {prof.is_orphaned && (
-                          <span className="clean-ratio-badge">Orphaned</span>
-                        )}
-                        {!prof.is_orphaned && prof.is_stale && (
-                          <span className="clean-ratio-badge">Inactive 90d+</span>
-                        )}
-                      </div>
-                      <span className="clean-item-desc">
-                        {prof.account_hint ? `${prof.account_hint} · ` : ''}
-                        {formatLastActive(prof.last_active_unix)} · Safe Cache:{' '}
-                        {formatBytes(prof.safe_cache_bytes)} · Site Data:{' '}
-                        {formatBytes(prof.site_data_bytes)}
-                      </span>
-                    </div>
-                  </div>
-                  <div className="clean-item-right">
-                    <span className="clean-item-size">{formatBytes(prof.total_bytes)}</span>
-                    <span className="clean-item-files">Inspect &rarr;</span>
-                  </div>
-                </div>
+                />
               ))
             ))}
         </div>

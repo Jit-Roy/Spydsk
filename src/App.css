@@ -880,23 +880,26 @@ body,
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 16px;
-  height: 16px;
+  width: 18px;
+  height: 18px;
   background: transparent;
   border: none;
   color: #71717a;
   cursor: pointer;
   padding: 0;
+  border-radius: 3px;
   flex-shrink: 0;
+  transition: color 0.1s ease, background-color 0.1s ease;
 }
 
 .chevron-btn:hover {
   color: #ffffff;
+  background-color: #1e1e24;
 }
 
 .chevron-spacer {
-  width: 16px;
-  height: 16px;
+  width: 18px;
+  height: 18px;
   flex-shrink: 0;
 }
 
@@ -1211,6 +1214,10 @@ body,
 
 .data-row.selected-row .chevron-btn {
   color: #ffffff !important;
+}
+
+.data-row.selected-row .chevron-btn:hover {
+  background-color: #32323d;
 }
 
 .data-row.selected-row .pct-pill-track {

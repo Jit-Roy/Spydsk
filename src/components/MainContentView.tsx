@@ -103,8 +103,7 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
   // Search filter state beside "All" button
   const [searchFilter, setSearchFilter] = useState<string>('');
 
-  // Reliable click-pair tracking & in-flight load guard for Tree View expansion
-  const lastRowClickRef = useRef<{ key: string; time: number } | null>(null);
+  // In-flight load guard for Tree View expansion
   const loadingNodesRef = useRef<Set<number>>(new Set());
 
   // Close context menu & dropdown on outside click
@@ -154,7 +153,6 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
 
   // Load root children for Tree View (re-loads when rootId, selectedCategory, or settings.minFileSizeKb changes)
   useEffect(() => {
-    lastRowClickRef.current = null;
     loadingNodesRef.current.clear();
     if (rootId !== null) {
       setExpanded({});
@@ -251,37 +249,6 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
       ...prev,
       [parentId]: !prev[parentId],
     }));
-  };
-
-  const handleDirRowClick = (dir: FileNodeDto, e: React.MouseEvent) => {
-    e.stopPropagation();
-    setSelectedPathState(dir.path);
-    setSelectedNode(dir);
-
-    const now = performance.now();
-    const rowKey = `dir_${dir.id}`;
-    const prev = lastRowClickRef.current;
-    if (prev && prev.key === rowKey && now - prev.time <= 450) {
-      lastRowClickRef.current = null;
-      void toggleExpandFolder(dir, e);
-    } else {
-      lastRowClickRef.current = { key: rowKey, time: now };
-    }
-  };
-
-  const handleFileStackRowClick = (parentId: number, e: React.MouseEvent) => {
-    e.stopPropagation();
-    setSelectedPathState(`stack_${parentId}`);
-
-    const now = performance.now();
-    const rowKey = `stack_${parentId}`;
-    const prev = lastRowClickRef.current;
-    if (prev && prev.key === rowKey && now - prev.time <= 450) {
-      lastRowClickRef.current = null;
-      toggleExpandFileStack(parentId, e);
-    } else {
-      lastRowClickRef.current = { key: rowKey, time: now };
-    }
   };
 
   const handleSort = (field: SortField) => {
@@ -444,18 +411,17 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
             <tr
               className={`data-row file-stack-row ${selectedPathState === `stack_${parentId}` ? 'selected-row' : ''
                 }`}
-              onClick={(e) => handleFileStackRowClick(parentId, e)}
+              onClick={(e) => {
+                e.stopPropagation();
+                setSelectedPathState(`stack_${parentId}`);
+              }}
             >
               <td className="col-name" style={{ paddingLeft: `${depth * 20 + 8}px` }}>
                 <div className="name-cell">
                   {/* Chevron Arrow Toggle */}
                   <button
                     className="chevron-btn"
-                    onClick={(e) => {
-                      lastRowClickRef.current = null;
-                      toggleExpandFileStack(parentId, e);
-                    }}
-                    onDoubleClick={(e) => e.stopPropagation()}
+                    onClick={(e) => toggleExpandFileStack(parentId, e)}
                     title={isStackExp ? 'Collapse files' : 'Expand files'}
                   >
                     {isStackExp ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
@@ -552,7 +518,7 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
             <React.Fragment key={dir.id}>
               <tr
                 className={`data-row dir-row ${isSelected ? 'selected-row' : ''}`}
-                onClick={(e) => handleDirRowClick(dir, e)}
+                onClick={(e) => handleRowClick(dir, e)}
                 onContextMenu={(e) => handleRowContextMenu(e, dir)}
               >
                 <td className="col-name" style={{ paddingLeft: `${depth * 20 + 8}px` }}>
@@ -560,11 +526,8 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
                     {/* Chevron Arrow Toggle */}
                     <button
                       className="chevron-btn"
-                      onClick={(e) => {
-                        lastRowClickRef.current = null;
-                        void toggleExpandFolder(dir, e);
-                      }}
-                      onDoubleClick={(e) => e.stopPropagation()}
+                      onClick={(e) => void toggleExpandFolder(dir, e)}
+                      title={isExp ? 'Collapse folder' : 'Expand folder'}
                     >
                       {isExp ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
                     </button>

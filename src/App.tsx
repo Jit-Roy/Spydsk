@@ -22,6 +22,7 @@ import { RightSidebar } from './components/RightSidebar';
 import { MainContentView } from './components/MainContentView';
 import { SettingsView } from './components/SettingsView';
 import { BrowserCacheView } from './components/BrowserCacheView';
+import { FolderCard } from './components/FolderCard';
 import {
   DriveInfo,
   ScanProgress,
@@ -374,14 +375,19 @@ export const App: React.FC = () => {
     }
   };
 
-  // Toggle selection for Quick Clean category
-  const toggleQuickCleanCategory = (catId: string, sizeBytes: number) => {
+  // Shared parent/child selection helpers across Quick Clean, Deep Clean, and Dev Cleaner
+  const toggleCategoryWithChildren = (
+    selectionMap: { [key: string]: boolean },
+    setSelectionMap: React.Dispatch<React.SetStateAction<{ [key: string]: boolean }>>,
+    selectKey: string,
+    childrenKey: string,
+    sizeBytes: number
+  ) => {
     if (sizeBytes === 0) return;
-    const isCurrentlySelected = !!selectedCleanCategories[catId];
-    setSelectedCleanCategories((prev) => ({ ...prev, [catId]: !isCurrentlySelected }));
+    const isCurrentlySelected = !!selectionMap[selectKey];
+    setSelectionMap((prev) => ({ ...prev, [selectKey]: !isCurrentlySelected }));
 
-    // Reset granular child overrides for this category
-    const children = categoryChildren[catId] || [];
+    const children = categoryChildren[childrenKey] || [];
     if (children.length > 0) {
       setExcludedChildPaths((prev) => {
         const next = { ...prev };
@@ -396,83 +402,7 @@ export const App: React.FC = () => {
     }
   };
 
-  // Toggle selection for child inside Quick Clean category
-  const toggleQuickCleanChild = (catId: string, child: CategoryChildItem) => {
-    const isParentSelected = !!selectedCleanCategories[catId];
-    if (isParentSelected) {
-      setExcludedChildPaths((prev) => ({
-        ...prev,
-        [child.path]: !prev[child.path],
-      }));
-    } else {
-      setSelectedChildPaths((prev) => ({
-        ...prev,
-        [child.path]: !prev[child.path],
-      }));
-    }
-  };
-
-  // Toggle selection for Deep Clean category
-  const toggleDeepCleanCategory = (catId: string, sizeBytes: number) => {
-    if (sizeBytes === 0) return;
-    const isCurrentlySelected = !!selectedDeepCleanCategories[catId];
-    setSelectedDeepCleanCategories((prev) => ({ ...prev, [catId]: !isCurrentlySelected }));
-
-    const children = categoryChildren[catId] || [];
-    if (children.length > 0) {
-      setExcludedChildPaths((prev) => {
-        const next = { ...prev };
-        children.forEach((c) => delete next[c.path]);
-        return next;
-      });
-      setSelectedChildPaths((prev) => {
-        const next = { ...prev };
-        children.forEach((c) => delete next[c.path]);
-        return next;
-      });
-    }
-  };
-
-  // Toggle selection for child inside Deep Clean category
-  const toggleDeepCleanChild = (catId: string, child: CategoryChildItem) => {
-    const isParentSelected = !!selectedDeepCleanCategories[catId];
-    if (isParentSelected) {
-      setExcludedChildPaths((prev) => ({
-        ...prev,
-        [child.path]: !prev[child.path],
-      }));
-    } else {
-      setSelectedChildPaths((prev) => ({
-        ...prev,
-        [child.path]: !prev[child.path],
-      }));
-    }
-  };
-
-  // Toggle selection for Dev Clean item
-  const toggleDevCleanItem = (path: string, id: string, sizeBytes: number) => {
-    if (sizeBytes === 0) return;
-    const isCurrentlySelected = !!selectedDevItems[path];
-    setSelectedDevItems((prev) => ({ ...prev, [path]: !isCurrentlySelected }));
-
-    const children = categoryChildren[id] || [];
-    if (children.length > 0) {
-      setExcludedChildPaths((prev) => {
-        const next = { ...prev };
-        children.forEach((c) => delete next[c.path]);
-        return next;
-      });
-      setSelectedChildPaths((prev) => {
-        const next = { ...prev };
-        children.forEach((c) => delete next[c.path]);
-        return next;
-      });
-    }
-  };
-
-  // Toggle selection for child inside Dev Clean item
-  const toggleDevCleanChild = (itemPath: string, child: CategoryChildItem) => {
-    const isParentSelected = !!selectedDevItems[itemPath];
+  const toggleChildSelection = (isParentSelected: boolean, child: CategoryChildItem) => {
     if (isParentSelected) {
       setExcludedChildPaths((prev) => ({
         ...prev,
@@ -1187,99 +1117,47 @@ export const App: React.FC = () => {
                 <div className="clean-items-scroll">
                   {quickCleanResult.categories.map((cat) => {
                     const isParentSelected = !!selectedCleanCategories[cat.id];
-                    const isExpanded = !!expandedCategories[cat.id];
                     const children = categoryChildren[cat.id] || [];
-                    const isLoading = !!loadingChildren[cat.id];
-                    const hasSpecificChildren = children.length > 0 && !isParentSelected && children.some((c) => selectedChildPaths[c.path]);
-                    const isRowHighlighted = isParentSelected || hasSpecificChildren;
+                    const hasSpecificChildren =
+                      children.length > 0 &&
+                      !isParentSelected &&
+                      children.some((c) => selectedChildPaths[c.path]);
 
                     return (
-                      <React.Fragment key={cat.id}>
-                        <div
-                          className={`clean-item-card ${isRowHighlighted ? 'selected-row' : ''} ${cat.size_bytes === 0 ? 'empty' : ''}`}
-                          title={cat.path || cat.description}
-                          onClick={() => toggleQuickCleanCategory(cat.id, cat.size_bytes)}
-                        >
-                          <div className="clean-item-left">
-                            {cat.size_bytes > 0 && cat.path ? (
-                              <button
-                                type="button"
-                                className="clean-chevron-btn"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  toggleExpandCategory(cat.id, cat.path);
-                                }}
-                                title={isExpanded ? 'Collapse folder' : 'Expand folder to see details'}
-                              >
-                                {isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                              </button>
-                            ) : (
-                              <span className="clean-chevron-spacer" />
-                            )}
-                            <Folder size={15} className="folder-icon" />
-                            <div className="clean-item-info">
-                              <span className="clean-item-name">{cat.name}</span>
-                              <span className="clean-item-desc">{cat.description}</span>
-                              <span className="clean-item-path">{cat.path}</span>
-                            </div>
-                          </div>
-                          <div className="clean-item-right">
-                            <span className="clean-item-size">{formatBytes(cat.size_bytes)}</span>
-                            <span className="clean-item-files">
-                              {cat.file_count > 0 ? `${cat.file_count.toLocaleString()} files` : 'Clean'}
-                            </span>
-                          </div>
-                        </div>
-
-                        {/* Granular Child Items when expanded */}
-                        {isExpanded && (
-                          <div className="clean-child-list">
-                            {isLoading ? (
-                              <div className="clean-child-status">
-                                <Loader2 size={13} className="spin-icon" />
-                                <span>Scanning folder items...</span>
-                              </div>
-                            ) : children.length === 0 ? (
-                              <div className="clean-child-status">
-                                <span>Folder is clean or items locked by running processes</span>
-                              </div>
-                            ) : (
-                              children.map((child) => {
-                                const isChildSelected = isParentSelected
-                                  ? !excludedChildPaths[child.path]
-                                  : !!selectedChildPaths[child.path];
-                                return (
-                                  <div
-                                    key={child.path}
-                                    className={`clean-child-row ${isChildSelected ? 'selected-row' : ''}`}
-                                    title={child.path}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      toggleQuickCleanChild(cat.id, child);
-                                    }}
-                                  >
-                                    <div className="clean-child-left">
-                                      {child.is_dir ? (
-                                        <Folder size={14} className="folder-icon" />
-                                      ) : (
-                                        <File size={14} className="clean-file-icon" />
-                                      )}
-                                      <span className="clean-child-name">{child.name}</span>
-                                      <span className="clean-child-path">{child.path}</span>
-                                    </div>
-                                    <div className="clean-child-right">
-                                      <span className="clean-child-size">{formatBytes(child.size_bytes)}</span>
-                                      {child.is_dir && child.file_count > 0 && (
-                                        <span className="clean-child-count">{child.file_count.toLocaleString()} files</span>
-                                      )}
-                                    </div>
-                                  </div>
-                                );
-                              })
-                            )}
-                          </div>
-                        )}
-                      </React.Fragment>
+                      <FolderCard
+                        key={cat.id}
+                        itemKey={`quick_clean_${cat.id}`}
+                        title={cat.name}
+                        description={cat.description}
+                        path={cat.path}
+                        tooltip={cat.path || cat.description}
+                        sizeText={formatBytes(cat.size_bytes)}
+                        subText={cat.file_count > 0 ? `${cat.file_count.toLocaleString()} files` : 'Clean'}
+                        isSelected={isParentSelected || hasSpecificChildren}
+                        isEmpty={cat.size_bytes === 0}
+                        canExpand={cat.size_bytes > 0 && !!cat.path}
+                        reserveChevronSpace={true}
+                        isExpanded={!!expandedCategories[cat.id]}
+                        isLoadingChildren={!!loadingChildren[cat.id]}
+                        emptyChildrenText="Folder is clean or items locked by running processes"
+                        onSelect={() =>
+                          toggleCategoryWithChildren(
+                            selectedCleanCategories,
+                            setSelectedCleanCategories,
+                            cat.id,
+                            cat.id,
+                            cat.size_bytes
+                          )
+                        }
+                        onToggleExpand={() => toggleExpandCategory(cat.id, cat.path)}
+                        childrenItems={children}
+                        isChildSelected={(child) =>
+                          isParentSelected
+                            ? !excludedChildPaths[child.path]
+                            : !!selectedChildPaths[child.path]
+                        }
+                        onToggleChild={(child) => toggleChildSelection(isParentSelected, child)}
+                      />
                     );
                   })}
                 </div>
@@ -1399,101 +1277,46 @@ export const App: React.FC = () => {
                   ) : (
                     devCleanResult.items.map((item) => {
                       const isParentSelected = !!selectedDevItems[item.path];
-                      const isExpanded = !!expandedCategories[item.id];
                       const children = categoryChildren[item.id] || [];
-                      const isLoading = !!loadingChildren[item.id];
-                      const hasSpecificChildren = children.length > 0 && !isParentSelected && children.some((c) => selectedChildPaths[c.path]);
-                      const isItemHighlighted = isParentSelected || hasSpecificChildren;
+                      const hasSpecificChildren =
+                        children.length > 0 &&
+                        !isParentSelected &&
+                        children.some((c) => selectedChildPaths[c.path]);
 
                       return (
-                        <React.Fragment key={item.id}>
-                          <div
-                            className={`clean-item-card ${isItemHighlighted ? 'selected-row' : ''}`}
-                            title={item.path}
-                            onClick={() => toggleDevCleanItem(item.path, item.id, item.size_bytes)}
-                          >
-                            <div className="clean-item-left">
-                              {item.size_bytes > 0 && item.path ? (
-                                <button
-                                  type="button"
-                                  className="clean-chevron-btn"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    toggleExpandCategory(item.id, item.path);
-                                  }}
-                                  title={isExpanded ? 'Collapse folder' : 'Expand folder to see details'}
-                                >
-                                  {isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                                </button>
-                              ) : (
-                                <span className="clean-chevron-spacer" />
-                              )}
-                              <Folder size={15} className="folder-icon" />
-                              <div className="clean-item-info">
-                                <div className="clean-item-title-row">
-                                  <span className="clean-item-name">{item.project_name}</span>
-                                  <span className="clean-artifact-pill">{item.artifact_type}</span>
-                                </div>
-                                <span className="clean-item-path">{item.path}</span>
-                              </div>
-                            </div>
-                            <div className="clean-item-right">
-                              <span className="clean-item-size">{formatBytes(item.size_bytes)}</span>
-                              <span className="clean-item-files">
-                                {item.file_count > 0 ? `${item.file_count.toLocaleString()} files` : 'Empty'}
-                              </span>
-                            </div>
-                          </div>
-
-                          {/* Granular Child Items for Dev Cleaner */}
-                          {isExpanded && (
-                            <div className="clean-child-list">
-                              {isLoading ? (
-                                <div className="clean-child-status">
-                                  <Loader2 size={13} className="spin-icon" />
-                                  <span>Scanning project build files...</span>
-                                </div>
-                              ) : children.length === 0 ? (
-                                <div className="clean-child-status">
-                                  <span>No subfolders found</span>
-                                </div>
-                              ) : (
-                                children.map((child) => {
-                                  const isChildSelected = isParentSelected
-                                    ? !excludedChildPaths[child.path]
-                                    : !!selectedChildPaths[child.path];
-                                  return (
-                                    <div
-                                      key={child.path}
-                                      className={`clean-child-row ${isChildSelected ? 'selected-row' : ''}`}
-                                      title={child.path}
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        toggleDevCleanChild(item.path, child);
-                                      }}
-                                    >
-                                      <div className="clean-child-left">
-                                        {child.is_dir ? (
-                                          <Folder size={14} className="folder-icon" />
-                                        ) : (
-                                          <File size={14} className="clean-file-icon" />
-                                        )}
-                                        <span className="clean-child-name">{child.name}</span>
-                                        <span className="clean-child-path">{child.path}</span>
-                                      </div>
-                                      <div className="clean-child-right">
-                                        <span className="clean-child-size">{formatBytes(child.size_bytes)}</span>
-                                        {child.is_dir && child.file_count > 0 && (
-                                          <span className="clean-child-count">{child.file_count.toLocaleString()} files</span>
-                                        )}
-                                      </div>
-                                    </div>
-                                  );
-                                })
-                              )}
-                            </div>
-                          )}
-                        </React.Fragment>
+                        <FolderCard
+                          key={item.id}
+                          itemKey={`dev_clean_${item.id}`}
+                          title={item.project_name}
+                          path={item.path}
+                          badges={<span className="clean-artifact-pill">{item.artifact_type}</span>}
+                          sizeText={formatBytes(item.size_bytes)}
+                          subText={item.file_count > 0 ? `${item.file_count.toLocaleString()} files` : 'Empty'}
+                          isSelected={isParentSelected || hasSpecificChildren}
+                          canExpand={item.size_bytes > 0 && !!item.path}
+                          reserveChevronSpace={true}
+                          isExpanded={!!expandedCategories[item.id]}
+                          isLoadingChildren={!!loadingChildren[item.id]}
+                          loadingChildrenText="Scanning project build files..."
+                          emptyChildrenText="No subfolders found"
+                          onSelect={() =>
+                            toggleCategoryWithChildren(
+                              selectedDevItems,
+                              setSelectedDevItems,
+                              item.path,
+                              item.id,
+                              item.size_bytes
+                            )
+                          }
+                          onToggleExpand={() => toggleExpandCategory(item.id, item.path)}
+                          childrenItems={children}
+                          isChildSelected={(child) =>
+                            isParentSelected
+                              ? !excludedChildPaths[child.path]
+                              : !!selectedChildPaths[child.path]
+                          }
+                          onToggleChild={(child) => toggleChildSelection(isParentSelected, child)}
+                        />
                       );
                     })
                   )}
@@ -1741,107 +1564,55 @@ export const App: React.FC = () => {
                 <div className="clean-items-scroll">
                   {deepCleanResult.categories.map((cat) => {
                     const isParentSelected = !!selectedDeepCleanCategories[cat.id];
-                    const isExpanded = !!expandedCategories[cat.id];
                     const children = categoryChildren[cat.id] || [];
-                    const isLoading = !!loadingChildren[cat.id];
-                    const hasSpecificChildren = children.length > 0 && !isParentSelected && children.some((c) => selectedChildPaths[c.path]);
-                    const isRowHighlighted = isParentSelected || hasSpecificChildren;
+                    const hasSpecificChildren =
+                      children.length > 0 &&
+                      !isParentSelected &&
+                      children.some((c) => selectedChildPaths[c.path]);
 
                     return (
-                      <React.Fragment key={cat.id}>
-                        <div
-                          className={`clean-item-card ${isRowHighlighted ? 'selected-row' : ''} ${cat.size_bytes === 0 ? 'empty' : ''}`}
-                          title={cat.path || cat.description}
-                          onClick={() => toggleDeepCleanCategory(cat.id, cat.size_bytes)}
-                        >
-                          <div className="clean-item-left">
-                            {cat.size_bytes > 0 && cat.path ? (
-                              <button
-                                type="button"
-                                className="clean-chevron-btn"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  toggleExpandCategory(cat.id, cat.path);
-                                }}
-                                title={isExpanded ? 'Collapse folder' : 'Expand folder to see details'}
-                              >
-                                {isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                              </button>
-                            ) : (
-                              <span className="clean-chevron-spacer" />
-                            )}
-                            <Folder size={15} className="folder-icon" />
-                            <div className="clean-item-info">
-                              <div className="clean-item-title-row">
-                                <span className="clean-item-name">{cat.name}</span>
-                                {!cat.is_safe && (
-                                  <span className="clean-caution-tag">
-                                    <AlertTriangle size={11} />
-                                    <span>Caution</span>
-                                  </span>
-                                )}
-                              </div>
-                              <span className="clean-item-desc">{cat.description}</span>
-                              <span className="clean-item-path">{cat.path}</span>
-                            </div>
-                          </div>
-                          <div className="clean-item-right">
-                            <span className="clean-item-size">{formatBytes(cat.size_bytes)}</span>
-                            <span className="clean-item-files">
-                              {cat.file_count > 0 ? `${cat.file_count.toLocaleString()} files` : 'Clean'}
+                      <FolderCard
+                        key={cat.id}
+                        itemKey={`deep_clean_${cat.id}`}
+                        title={cat.name}
+                        description={cat.description}
+                        path={cat.path}
+                        tooltip={cat.path || cat.description}
+                        badges={
+                          !cat.is_safe ? (
+                            <span className="clean-caution-tag">
+                              <AlertTriangle size={11} />
+                              <span>Caution</span>
                             </span>
-                          </div>
-                        </div>
-
-                        {/* Granular Child Items for Deep Clean */}
-                        {isExpanded && (
-                          <div className="clean-child-list">
-                            {isLoading ? (
-                              <div className="clean-child-status">
-                                <Loader2 size={13} className="spin-icon" />
-                                <span>Scanning folder items...</span>
-                              </div>
-                            ) : children.length === 0 ? (
-                              <div className="clean-child-status">
-                                <span>Folder is clean or items locked by Windows System</span>
-                              </div>
-                            ) : (
-                              children.map((child) => {
-                                const isChildSelected = isParentSelected
-                                  ? !excludedChildPaths[child.path]
-                                  : !!selectedChildPaths[child.path];
-                                return (
-                                  <div
-                                    key={child.path}
-                                    className={`clean-child-row ${isChildSelected ? 'selected-row' : ''}`}
-                                    title={child.path}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      toggleDeepCleanChild(cat.id, child);
-                                    }}
-                                  >
-                                    <div className="clean-child-left">
-                                      {child.is_dir ? (
-                                        <Folder size={14} className="folder-icon" />
-                                      ) : (
-                                        <File size={14} className="clean-file-icon" />
-                                      )}
-                                      <span className="clean-child-name">{child.name}</span>
-                                      <span className="clean-child-path">{child.path}</span>
-                                    </div>
-                                    <div className="clean-child-right">
-                                      <span className="clean-child-size">{formatBytes(child.size_bytes)}</span>
-                                      {child.is_dir && child.file_count > 0 && (
-                                        <span className="clean-child-count">{child.file_count.toLocaleString()} files</span>
-                                      )}
-                                    </div>
-                                  </div>
-                                );
-                              })
-                            )}
-                          </div>
-                        )}
-                      </React.Fragment>
+                          ) : undefined
+                        }
+                        sizeText={formatBytes(cat.size_bytes)}
+                        subText={cat.file_count > 0 ? `${cat.file_count.toLocaleString()} files` : 'Clean'}
+                        isSelected={isParentSelected || hasSpecificChildren}
+                        isEmpty={cat.size_bytes === 0}
+                        canExpand={cat.size_bytes > 0 && !!cat.path}
+                        reserveChevronSpace={true}
+                        isExpanded={!!expandedCategories[cat.id]}
+                        isLoadingChildren={!!loadingChildren[cat.id]}
+                        emptyChildrenText="Folder is clean or items locked by Windows System"
+                        onSelect={() =>
+                          toggleCategoryWithChildren(
+                            selectedDeepCleanCategories,
+                            setSelectedDeepCleanCategories,
+                            cat.id,
+                            cat.id,
+                            cat.size_bytes
+                          )
+                        }
+                        onToggleExpand={() => toggleExpandCategory(cat.id, cat.path)}
+                        childrenItems={children}
+                        isChildSelected={(child) =>
+                          isParentSelected
+                            ? !excludedChildPaths[child.path]
+                            : !!selectedChildPaths[child.path]
+                        }
+                        onToggleChild={(child) => toggleChildSelection(isParentSelected, child)}
+                      />
                     );
                   })}
                 </div>
@@ -1962,37 +1733,34 @@ export const App: React.FC = () => {
                 )}
 
                 <div className="clean-items-scroll">
-                  {spaceSaverResult.items.map((item) => {
-                    const isSelected = !!selectedSpaceSaverItems[item.id];
-                    return (
-                      <div
-                        key={item.id}
-                        className={`clean-item-card ${isSelected ? 'selected-row' : ''}`}
-                        title={item.path}
-                        onClick={() => toggleSpaceSaverItem(item.id)}
-                      >
-                        <div className="clean-item-left">
-                          {item.is_dir ? (
-                            <Folder size={15} className="folder-icon" />
-                          ) : (
-                            <File size={15} className="clean-file-icon" />
-                          )}
-                          <div className="clean-item-info">
-                            <span className="clean-item-name">{item.name}</span>
-                            <span className="clean-ratio-badge">-{item.compression_ratio_pct}%</span>
-                            <span className="clean-item-path">{item.path}</span>
-                          </div>
-                        </div>
-
-                        <div className="clean-item-right">
-                          <span className="clean-item-size">{formatBytes(item.original_size_bytes)}</span>
-                          <span className="clean-item-files">
-                            Save ~{formatBytes(item.estimated_savings_bytes)}
-                          </span>
-                        </div>
-                      </div>
-                    );
-                  })}
+                  {spaceSaverResult.items.map((item) => (
+                    <FolderCard
+                      key={item.id}
+                      itemKey={`space_saver_${item.id}`}
+                      title={item.name}
+                      path={item.path}
+                      icon={
+                        item.is_dir ? (
+                          <Folder size={15} className="folder-icon" />
+                        ) : (
+                          <File size={15} className="clean-file-icon" />
+                        )
+                      }
+                      badges={<span className="clean-ratio-badge">-{item.compression_ratio_pct}%</span>}
+                      sizeText={formatBytes(item.original_size_bytes)}
+                      subText={`Save ~${formatBytes(item.estimated_savings_bytes)}`}
+                      isSelected={!!selectedSpaceSaverItems[item.id]}
+                      canExpand={item.is_dir && !!item.path}
+                      reserveChevronSpace={true}
+                      isExpanded={!!expandedCategories[`space_${item.id}`]}
+                      isLoadingChildren={!!loadingChildren[`space_${item.id}`]}
+                      emptyChildrenText="No subfolders found"
+                      onSelect={() => toggleSpaceSaverItem(item.id)}
+                      onToggleExpand={() => toggleExpandCategory(`space_${item.id}`, item.path)}
+                      childrenItems={categoryChildren[`space_${item.id}`] || []}
+                      isChildSelected={() => !!selectedSpaceSaverItems[item.id]}
+                    />
+                  ))}
                 </div>
               </div>
             )}
