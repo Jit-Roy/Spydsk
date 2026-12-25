@@ -272,7 +272,10 @@ export const App: React.FC = () => {
       setIsScanning(true);
       setDeepPurgeSuccessMsg(null);
       try {
-        const result: QuickCleanResult = await invoke('deep_clean_scan', { drive: scanPath });
+        const result: QuickCleanResult = await invoke('deep_clean_scan', {
+          drive: scanPath,
+          protectedPaths: settings.protectedPaths,
+        });
         setDeepCleanResult(result);
         setSelectedDeepCleanCategories({});
       } catch (err) {
@@ -355,14 +358,18 @@ export const App: React.FC = () => {
   }, []);
 
   // Expand/collapse category to view child files/subfolders
-  const toggleExpandCategory = async (key: string, path: string) => {
+  const toggleExpandCategory = async (key: string, path: string, deepCategoryId?: string) => {
     const nextState = !expandedCategories[key];
     setExpandedCategories((prev) => ({ ...prev, [key]: nextState }));
-    if (nextState && !categoryChildren[key] && path) {
+    if (nextState && !categoryChildren[key] && (path || deepCategoryId)) {
       setLoadingChildren((prev) => ({ ...prev, [key]: true }));
       try {
-        const children: CategoryChildItem[] =
-          key === 'browser_cache'
+        const children: CategoryChildItem[] = deepCategoryId
+          ? await invoke('list_deep_clean_children', {
+              drive: selectedPath,
+              categoryId: deepCategoryId,
+            })
+          : key === 'browser_cache'
             ? await invoke('list_quick_clean_browser_cache_children')
             : await invoke('list_category_children', { path });
         setCategoryChildren((prev) => ({ ...prev, [key]: children }));
@@ -489,7 +496,7 @@ export const App: React.FC = () => {
 
       deepCleanResult.categories.forEach((cat) => {
         const isParentSelected = !!selectedDeepCleanCategories[cat.id];
-        const children = categoryChildren[cat.id] || [];
+        const children = categoryChildren[`deep_${cat.id}`] || [];
 
         if (isParentSelected) {
           const excluded = children.filter((c) => excludedChildPaths[c.path]);
@@ -527,7 +534,10 @@ export const App: React.FC = () => {
 
       setDeepPurgeSuccessMsg(`Successfully deep cleaned ${formatBytes(totalFreed)} across ${totalFiles.toLocaleString()} files!`);
 
-      const refreshed: QuickCleanResult = await invoke('deep_clean_scan', { drive: selectedPath });
+      const refreshed: QuickCleanResult = await invoke('deep_clean_scan', {
+        drive: selectedPath,
+        protectedPaths: settings.protectedPaths,
+      });
       setDeepCleanResult(refreshed);
       setSelectedDeepCleanCategories({});
       setCategoryChildren({});
@@ -802,13 +812,14 @@ export const App: React.FC = () => {
   // Compute total selected size for Deep Clean
   const totalSelectedDeepCleanSize = deepCleanResult
     ? deepCleanResult.categories.reduce((sum, cat) => {
+        const children = categoryChildren[`deep_${cat.id}`] || [];
         if (selectedDeepCleanCategories[cat.id]) {
-          const excludedBytes = (categoryChildren[cat.id] || [])
+          const excludedBytes = children
             .filter((c) => excludedChildPaths[c.path])
             .reduce((cSum, c) => cSum + c.size_bytes, 0);
           return sum + Math.max(0, cat.size_bytes - excludedBytes);
         } else {
-          const childBytes = (categoryChildren[cat.id] || [])
+          const childBytes = children
             .filter((c) => selectedChildPaths[c.path])
             .reduce((cSum, c) => cSum + c.size_bytes, 0);
           return sum + childBytes;
@@ -1563,8 +1574,9 @@ export const App: React.FC = () => {
 
                 <div className="clean-items-scroll">
                   {deepCleanResult.categories.map((cat) => {
+                    const deepKey = `deep_${cat.id}`;
                     const isParentSelected = !!selectedDeepCleanCategories[cat.id];
-                    const children = categoryChildren[cat.id] || [];
+                    const children = categoryChildren[deepKey] || [];
                     const hasSpecificChildren =
                       children.length > 0 &&
                       !isParentSelected &&
@@ -1590,21 +1602,21 @@ export const App: React.FC = () => {
                         subText={cat.file_count > 0 ? `${cat.file_count.toLocaleString()} files` : 'Clean'}
                         isSelected={isParentSelected || hasSpecificChildren}
                         isEmpty={cat.size_bytes === 0}
-                        canExpand={cat.size_bytes > 0 && !!cat.path}
+                        canExpand={cat.size_bytes > 0}
                         reserveChevronSpace={true}
-                        isExpanded={!!expandedCategories[cat.id]}
-                        isLoadingChildren={!!loadingChildren[cat.id]}
+                        isExpanded={!!expandedCategories[deepKey]}
+                        isLoadingChildren={!!loadingChildren[deepKey]}
                         emptyChildrenText="Folder is clean or items locked by Windows System"
                         onSelect={() =>
                           toggleCategoryWithChildren(
                             selectedDeepCleanCategories,
                             setSelectedDeepCleanCategories,
                             cat.id,
-                            cat.id,
+                            deepKey,
                             cat.size_bytes
                           )
                         }
-                        onToggleExpand={() => toggleExpandCategory(cat.id, cat.path)}
+                        onToggleExpand={() => toggleExpandCategory(deepKey, cat.path, cat.id)}
                         childrenItems={children}
                         isChildSelected={(child) =>
                           isParentSelected

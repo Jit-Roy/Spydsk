@@ -1,5 +1,6 @@
 pub mod browser_cache;
 pub mod commands;
+pub mod deep_clean;
 pub mod fast_scanner;
 pub mod models;
 pub mod treemap;
@@ -57,6 +58,7 @@ pub fn run() {
             browser_cache_compress,
             close_browser_gracefully,
             list_quick_clean_browser_cache_children,
+            list_deep_clean_children,
             get_window_state_info,
             set_window_draggable,
             reveal_main_window,

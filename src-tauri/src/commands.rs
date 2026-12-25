@@ -44,6 +44,7 @@ pub struct DriveScanCache {
 pub struct AppState {
     pub drive_caches: Arc<RwLock<std::collections::HashMap<String, DriveScanCache>>>,
     pub active_drive: Arc<RwLock<String>>,
+    pub deep_clean_cache: crate::deep_clean::DeepCleanCache,
     pub cancel_flag: Arc<AtomicBool>,
     pub is_scanning: Arc<AtomicBool>,
 }
@@ -53,6 +54,7 @@ impl AppState {
         Self {
             drive_caches: Arc::new(RwLock::new(std::collections::HashMap::new())),
             active_drive: Arc::new(RwLock::new("c:\\".to_string())),
+            deep_clean_cache: Arc::new(RwLock::new(std::collections::HashMap::new())),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             is_scanning: Arc::new(AtomicBool::new(false)),
         }
@@ -1120,267 +1122,58 @@ pub async fn quick_clean_purge(drive: String, category_ids: Vec<String>) -> Resu
 // ==========================================================================
 
 #[tauri::command]
-pub async fn deep_clean_scan(drive: String) -> Result<QuickCleanResult, String> {
-    let start_time = std::time::Instant::now();
-    let drive_letter = drive.chars().next().unwrap_or('C').to_ascii_uppercase();
+pub async fn deep_clean_scan(
+    state: State<'_, AppState>,
+    drive: String,
+    protected_paths: Option<Vec<String>>,
+) -> Result<QuickCleanResult, String> {
+    let drive_key = normalize_drive_key(&drive);
+    let cached_scan_lock = state
+        .drive_caches
+        .read()
+        .ok()
+        .and_then(|caches| caches.get(&drive_key).map(|c| Arc::clone(&c.scan_state)));
+    let deep_cache = Arc::clone(&state.deep_clean_cache);
+    let prot = protected_paths.unwrap_or_default();
 
-    let local_appdata = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| "C:\\Users\\Default\\AppData\\Local".to_string());
-    let program_data = std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".to_string());
-    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
-
-    let specs: Vec<CategorySpec> = if drive_letter == 'C' {
-        vec![
-            CategorySpec::new(
-                "windows_old",
-                "Previous Windows Installations",
-                "Backup of old Windows installations (Windows.old) retained after upgrades",
-                vec![std::path::PathBuf::from("C:\\Windows.old")],
-                4,
-                false,
-                false,
-            ),
-            CategorySpec::new(
-                "delivery_opt",
-                "Delivery Optimization Files",
-                "Previously downloaded peer-to-peer Windows and Store updates",
-                vec![
-                    std::path::PathBuf::from(&windir).join("SoftwareDistribution").join("DeliveryOptimization").join("Cache"),
-                    std::path::PathBuf::from(&program_data).join("Microsoft").join("Network").join("Downloader"),
-                ],
-                4,
-                true,
-                true,
-            ),
-            CategorySpec::new(
-                "driver_store",
-                "Device Driver Staging Packages",
-                "Temporary backup files created when installing graphics and hardware drivers",
-                vec![
-                    std::path::PathBuf::from(&windir).join("System32").join("DriverStore").join("Temp"),
-                ],
-                4,
-                true,
-                true,
-            ),
-            CategorySpec::new(
-                "directx_cache",
-                "DirectX & GPU Shader Cache",
-                "Precompiled GPU shaders from games, apps, NVIDIA and AMD graphics",
-                vec![
-                    std::path::PathBuf::from(&local_appdata).join("D3DSCache"),
-                    std::path::PathBuf::from(&local_appdata).join("NVIDIA").join("DXCache"),
-                    std::path::PathBuf::from(&local_appdata).join("AMD").join("DxCache"),
-                    std::path::PathBuf::from(&local_appdata).join("Intel").join("ShaderCache"),
-                ],
-                3,
-                true,
-                true,
-            ),
-            CategorySpec::new(
-                "memory_dump",
-                "System Crash Memory Dumps",
-                "Full kernel crash dumps and minidump diagnostic files",
-                vec![
-                    std::path::PathBuf::from(&windir).join("MEMORY.DMP"),
-                    std::path::PathBuf::from(&windir).join("Minidump"),
-                ],
-                2,
-                true,
-                true,
-            ),
-            CategorySpec::new(
-                "prefetch",
-                "Windows Prefetch Data",
-                "Obsolete application launch optimization traces",
-                vec![std::path::PathBuf::from(&windir).join("Prefetch")],
-                2,
-                false,
-                true,
-            ),
-            CategorySpec::new(
-                "thumb_cache",
-                "File Explorer Thumbnail Cache",
-                "Cached image and video preview thumbnails (thumbcache databases)",
-                vec![std::path::PathBuf::from(&local_appdata).join("Microsoft").join("Windows").join("Explorer")],
-                2,
-                true,
-                true,
-            ),
-            CategorySpec::new(
-                "recycle_bin",
-                "Complete Recycle Bin",
-                "Permanently erase all deleted files sitting in the Recycle Bin",
-                vec![std::path::PathBuf::from("C:\\$Recycle.Bin")],
-                4,
-                true,
-                true,
-            ),
-        ]
-    } else {
-        let root = format!("{}:\\", drive_letter);
-        vec![
-            CategorySpec::new(
-                "recycle_bin",
-                format!("Recycle Bin ({}:)", drive_letter),
-                "Permanently erase all deleted files sitting in the Recycle Bin on this drive",
-                vec![std::path::PathBuf::from(&root).join("$Recycle.Bin")],
-                4,
-                true,
-                true,
-            ),
-            CategorySpec::new(
-                "driver_temp",
-                format!("Driver & System Temp ({}:)", drive_letter),
-                "Temporary driver and system files stored on this drive",
-                vec![std::path::PathBuf::from(&root).join("Temp")],
-                3,
-                true,
-                true,
-            ),
-        ]
-    };
-
-    let categories: Vec<CleanCategoryItem> = specs
-        .into_par_iter()
-        .map(|spec| {
-            let mut cat_size = 0u64;
-            let mut cat_files = 0usize;
-
-            for p in &spec.paths {
-                if p.exists() {
-                    let path_str = p.to_string_lossy();
-                    let (sz, cnt) = fast_win32_scan_dir(&path_str, spec.max_depth, 0);
-                    cat_size += sz;
-                    cat_files += cnt;
-                }
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(scan_lock) = cached_scan_lock {
+            if let Ok(guard) = scan_lock.read() {
+                return crate::deep_clean::run_deep_clean_scan(&drive, &prot, Some(&guard), &deep_cache);
             }
-
-            let display_path = spec
-                .paths
-                .first()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default();
-
-            CleanCategoryItem {
-                id: spec.id.to_string(),
-                name: spec.name.to_string(),
-                description: spec.description.to_string(),
-                path: display_path,
-                size_bytes: cat_size,
-                file_count: cat_files,
-                is_selected: spec.is_selected,
-                is_safe: spec.is_safe,
-            }
-        })
-        .collect();
-
-    let total_size_bytes = categories.iter().map(|c| c.size_bytes).sum();
-    let total_files = categories.iter().map(|c| c.file_count).sum();
-    let elapsed_ms = start_time.elapsed().as_millis() as u64;
-
-    Ok(QuickCleanResult {
-        total_size_bytes,
-        total_files,
-        categories,
-        elapsed_ms,
+        }
+        crate::deep_clean::run_deep_clean_scan(&drive, &prot, None, &deep_cache)
     })
+    .await
+    .map_err(|e| format!("Deep clean scan failed: {}", e))
 }
 
 #[tauri::command]
-pub async fn deep_clean_purge(drive: String, category_ids: Vec<String>) -> Result<(u64, usize), String> {
-    let drive_letter = drive.chars().next().unwrap_or('C').to_ascii_uppercase();
-    let mut total_freed = 0u64;
-    let mut total_removed = 0usize;
+pub fn list_deep_clean_children(
+    state: State<'_, AppState>,
+    drive: String,
+    category_id: String,
+) -> Vec<crate::models::CategoryChildItem> {
+    crate::deep_clean::get_deep_clean_children(&drive, &category_id, &state.deep_clean_cache)
+}
 
-    let local_appdata = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| "C:\\Users\\Default\\AppData\\Local".to_string());
-    let program_data = std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".to_string());
-    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
-
-    for cat_id in category_ids {
-        match cat_id.as_str() {
-            "windows_old" => {
-                let p = std::path::PathBuf::from("C:\\Windows.old");
-                let (f, c) = purge_dir_contents(&p);
-                total_freed += f;
-                total_removed += c;
-            }
-            "delivery_opt" => {
-                let p1 = std::path::PathBuf::from(&windir).join("SoftwareDistribution").join("DeliveryOptimization").join("Cache");
-                let p2 = std::path::PathBuf::from(&program_data).join("Microsoft").join("Network").join("Downloader");
-                let (f1, c1) = purge_dir_contents(&p1);
-                let (f2, c2) = purge_dir_contents(&p2);
-                total_freed += f1 + f2;
-                total_removed += c1 + c2;
-            }
-            "driver_store" => {
-                let p = std::path::PathBuf::from(&windir).join("System32").join("DriverStore").join("Temp");
-                let (f, c) = purge_dir_contents(&p);
-                total_freed += f;
-                total_removed += c;
-            }
-            "directx_cache" => {
-                for p in [
-                    std::path::PathBuf::from(&local_appdata).join("D3DSCache"),
-                    std::path::PathBuf::from(&local_appdata).join("NVIDIA").join("DXCache"),
-                    std::path::PathBuf::from(&local_appdata).join("AMD").join("DxCache"),
-                    std::path::PathBuf::from(&local_appdata).join("Intel").join("ShaderCache"),
-                ] {
-                    let (f, c) = purge_dir_contents(&p);
-                    total_freed += f;
-                    total_removed += c;
-                }
-            }
-            "memory_dump" => {
-                let p1 = std::path::PathBuf::from(&windir).join("MEMORY.DMP");
-                if p1.exists() {
-                    if let Ok(meta) = p1.metadata() {
-                        let sz = meta.len();
-                        if std::fs::remove_file(&p1).is_ok() {
-                            total_freed += sz;
-                            total_removed += 1;
-                        }
-                    }
-                }
-                let p2 = std::path::PathBuf::from(&windir).join("Minidump");
-                let (f2, c2) = purge_dir_contents(&p2);
-                total_freed += f2;
-                total_removed += c2;
-            }
-            "prefetch" => {
-                let p = std::path::PathBuf::from(&windir).join("Prefetch");
-                let (f, c) = purge_dir_contents(&p);
-                total_freed += f;
-                total_removed += c;
-            }
-            "thumb_cache" => {
-                let p = std::path::PathBuf::from(&local_appdata).join("Microsoft").join("Windows").join("Explorer");
-                if let Ok(entries) = std::fs::read_dir(&p) {
-                    for entry in entries.flatten() {
-                        let file_name = entry.file_name().to_string_lossy().to_string();
-                        if file_name.starts_with("thumbcache_") && file_name.ends_with(".db") {
-                            if let Ok(meta) = entry.metadata() {
-                                let sz = meta.len();
-                                if std::fs::remove_file(entry.path()).is_ok() {
-                                    total_freed += sz;
-                                    total_removed += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            "recycle_bin" => {
-                let root = format!("{}:\\$Recycle.Bin", drive_letter);
-                let p = std::path::PathBuf::from(&root);
-                let (f, c) = purge_dir_contents(&p);
-                total_freed += f;
-                total_removed += c;
-            }
-            _ => {}
-        }
-    }
-
-    Ok((total_freed, total_removed))
+#[tauri::command]
+pub async fn deep_clean_purge(
+    state: State<'_, AppState>,
+    drive: String,
+    category_ids: Vec<String>,
+) -> Result<(u64, usize), String> {
+    let deep_cache = Arc::clone(&state.deep_clean_cache);
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::deep_clean::purge_deep_clean_categories(
+            &drive,
+            category_ids,
+            &deep_cache,
+            purge_dir_contents,
+        )
+    })
+    .await
+    .map_err(|e| format!("Deep clean purge failed: {}", e))
 }
 
 

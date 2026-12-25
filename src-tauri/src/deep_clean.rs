@@ -1,0 +1,1216 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::{Instant, SystemTime};
+use rayon::prelude::*;
+
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::{
+    FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
+    WIN32_FIND_DATAW,
+};
+
+use crate::fast_scanner::ScanState;
+use crate::models::{CategoryChildItem, CleanCategoryItem, QuickCleanResult};
+
+const MAX_CHILDREN_DISPLAY: usize = 150;
+const MIN_LOG_FILE_BYTES: u64 = 1024 * 1024; // 1 MB threshold for drive-wide .log clutter
+const C_INSTALLER_MIN_AGE_SECS: u64 = 30 * 24 * 60 * 60; // 30 days
+
+#[derive(Clone, Default)]
+pub struct CachedDeepCategory {
+    pub children: Vec<CategoryChildItem>,
+    pub purge_targets: Vec<PathBuf>,
+}
+
+pub type DeepCleanCache = Arc<RwLock<HashMap<String, HashMap<String, CachedDeepCategory>>>>;
+
+#[derive(Clone)]
+struct FixedCategorySpec {
+    id: &'static str,
+    name: String,
+    description: &'static str,
+    paths: Vec<PathBuf>,
+    max_depth: usize,
+    is_selected: bool,
+    is_safe: bool,
+    thumbcache_only: bool,
+}
+
+fn normalize_path_lower(p: &str) -> String {
+    p.trim().replace('/', "\\").trim_end_matches('\\').to_lowercase()
+}
+
+fn is_protected_path(path_lower: &str, protected_lower: &[String]) -> bool {
+    if path_lower.ends_with("\\$recycle.bin")
+        || path_lower.contains("\\$recycle.bin\\")
+        || path_lower.ends_with("\\system volume information")
+        || path_lower.contains("\\system volume information\\")
+        || path_lower == "c:\\windows\\winsxs"
+        || path_lower.starts_with("c:\\windows\\winsxs\\")
+        || path_lower == "c:\\windows\\system32"
+        || path_lower.starts_with("c:\\windows\\system32\\")
+        || path_lower == "c:\\windows\\syswow64"
+        || path_lower.starts_with("c:\\windows\\syswow64\\")
+        || path_lower == "c:\\program files"
+        || path_lower.starts_with("c:\\program files\\")
+        || path_lower == "c:\\program files (x86)"
+        || path_lower.starts_with("c:\\program files (x86)\\")
+    {
+        return true;
+    }
+
+    protected_lower.iter().any(|prot| {
+        !prot.is_empty() && (path_lower == prot || path_lower.starts_with(&format!("{}\\", prot)))
+    })
+}
+
+fn is_dev_or_vcs_dir(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        "node_modules" | ".git" | ".hg" | ".svn" | "target" | ".venv" | "venv" | "__pycache__"
+    )
+}
+
+#[cfg(windows)]
+fn fast_scan_entry(path: &Path, max_depth: usize, current_depth: usize) -> (u64, usize) {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.is_file() {
+            return (meta.len(), 1);
+        }
+        if !meta.is_dir() {
+            return (0, 0);
+        }
+    } else {
+        return (0, 0);
+    }
+
+    if current_depth > max_depth {
+        return (0, 0);
+    }
+
+    let dir_str = path.to_string_lossy();
+    let mut search_pattern = String::with_capacity(dir_str.len() + 3);
+    search_pattern.push_str(&dir_str);
+    if !dir_str.ends_with('\\') && !dir_str.ends_with('/') {
+        search_pattern.push('\\');
+    }
+    search_pattern.push('*');
+
+    let mut wide: Vec<u16> = search_pattern.encode_utf16().collect();
+    wide.push(0);
+
+    let mut find_data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    let handle = unsafe {
+        FindFirstFileExW(
+            wide.as_ptr(),
+            FindExInfoBasic,
+            &mut find_data as *mut _ as *mut _,
+            FindExSearchNameMatch,
+            std::ptr::null(),
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return (0, 0);
+    }
+
+    let mut total_size = 0u64;
+    let mut total_files = 0usize;
+    let mut subdirs = Vec::new();
+
+    loop {
+        let name_len = find_data
+            .cFileName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(find_data.cFileName.len());
+        let is_dot = name_len == 1 && find_data.cFileName[0] == b'.' as u16;
+        let is_dotdot =
+            name_len == 2 && find_data.cFileName[0] == b'.' as u16 && find_data.cFileName[1] == b'.' as u16;
+
+        if !is_dot && !is_dotdot && name_len > 0 {
+            let attrs = find_data.dwFileAttributes;
+            let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+
+            if is_dir {
+                if !is_reparse && current_depth < max_depth {
+                    if let Ok(name) = String::from_utf16(&find_data.cFileName[..name_len]) {
+                        subdirs.push(path.join(name));
+                    }
+                }
+            } else {
+                let sz = ((find_data.nFileSizeHigh as u64) << 32) | (find_data.nFileSizeLow as u64);
+                total_size += sz;
+                total_files += 1;
+            }
+        }
+
+        if unsafe { FindNextFileW(handle, &mut find_data) } == 0 {
+            break;
+        }
+    }
+
+    unsafe {
+        FindClose(handle);
+    }
+
+    for sub in subdirs {
+        let (s, f) = fast_scan_entry(&sub, max_depth, current_depth + 1);
+        total_size += s;
+        total_files += f;
+    }
+
+    (total_size, total_files)
+}
+
+#[cfg(not(windows))]
+fn fast_scan_entry(path: &Path, max_depth: usize, current_depth: usize) -> (u64, usize) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return (0, 0);
+    };
+    if meta.is_file() {
+        return (meta.len(), 1);
+    }
+    if !meta.is_dir() || current_depth > max_depth {
+        return (0, 0);
+    }
+    let mut total_size = 0u64;
+    let mut total_files = 0usize;
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let (s, f) = fast_scan_entry(&entry.path(), max_depth, current_depth + 1);
+            total_size += s;
+            total_files += f;
+        }
+    }
+    (total_size, total_files)
+}
+
+fn collect_direct_children(
+    root: &Path,
+    max_sub_depth: usize,
+    thumbcache_only: bool,
+) -> Vec<CategoryChildItem> {
+    let mut out = Vec::new();
+    let Ok(meta) = std::fs::symlink_metadata(root) else {
+        return out;
+    };
+
+    if meta.is_file() {
+        let name = root
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| root.to_string_lossy().to_string());
+        out.push(CategoryChildItem {
+            name,
+            path: root.to_string_lossy().to_string(),
+            is_dir: false,
+            size_bytes: meta.len(),
+            file_count: 1,
+        });
+        return out;
+    }
+
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let entry_path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if thumbcache_only {
+                let lower = name.to_lowercase();
+                if !(lower.starts_with("thumbcache_") && lower.ends_with(".db")) {
+                    continue;
+                }
+            }
+            if let Ok(em) = entry.metadata() {
+                if em.is_dir() {
+                    let (sz, cnt) = fast_scan_entry(&entry_path, max_sub_depth, 0);
+                    if sz > 0 || cnt > 0 {
+                        out.push(CategoryChildItem {
+                            name,
+                            path: entry_path.to_string_lossy().to_string(),
+                            is_dir: true,
+                            size_bytes: sz,
+                            file_count: cnt,
+                        });
+                    }
+                } else if em.is_file() {
+                    out.push(CategoryChildItem {
+                        name,
+                        path: entry_path.to_string_lossy().to_string(),
+                        is_dir: false,
+                        size_bytes: em.len(),
+                        file_count: 1,
+                    });
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn scan_fixed_category(spec: FixedCategorySpec) -> (CleanCategoryItem, CachedDeepCategory) {
+    let mut total_size = 0u64;
+    let mut total_files = 0usize;
+    let mut children = Vec::new();
+    let mut seen_paths = HashSet::new();
+
+    for p in &spec.paths {
+        if !p.exists() {
+            continue;
+        }
+        let key = normalize_path_lower(&p.to_string_lossy());
+        if !seen_paths.insert(key) {
+            continue;
+        }
+
+        if spec.thumbcache_only {
+            let direct = collect_direct_children(p, 1, true);
+            for item in direct {
+                total_size += item.size_bytes;
+                total_files += item.file_count;
+                children.push(item);
+            }
+        } else {
+            let (sz, cnt) = fast_scan_entry(p, spec.max_depth, 0);
+            total_size += sz;
+            total_files += cnt;
+            if sz > 0 || cnt > 0 {
+                children.extend(collect_direct_children(p, 2, false));
+            }
+        }
+    }
+
+    children.sort_by_key(|c| std::cmp::Reverse(c.size_bytes));
+    if children.len() > MAX_CHILDREN_DISPLAY {
+        children.truncate(MAX_CHILDREN_DISPLAY);
+    }
+
+    let first_existing = spec
+        .paths
+        .iter()
+        .find(|p| p.exists())
+        .or_else(|| spec.paths.first())
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    let display_path = if spec.paths.len() > 1 {
+        format!("{} (+{} locations)", first_existing, spec.paths.len() - 1)
+    } else {
+        first_existing
+    };
+
+    let item = CleanCategoryItem {
+        id: spec.id.to_string(),
+        name: spec.name,
+        description: spec.description.to_string(),
+        path: display_path,
+        size_bytes: total_size,
+        file_count: total_files,
+        is_selected: spec.is_selected && total_size > 0,
+        is_safe: spec.is_safe,
+    };
+
+    let cache = CachedDeepCategory {
+        children,
+        purge_targets: Vec::new(),
+    };
+
+    (item, cache)
+}
+
+fn is_cache_folder_name(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        "temp"
+            | "tmp"
+            | ".cache"
+            | "crashdumps"
+            | "logs"
+            | "media cache"
+            | "media cache files"
+            | "deriveddatacache"
+            | "shadercache"
+    )
+}
+
+fn is_installer_file(name_lower: &str, path_lower: &str, modified_unix: u64, min_age_secs: Option<u64>) -> bool {
+    let is_ext_match = name_lower.ends_with(".iso")
+        || name_lower.ends_with(".img")
+        || name_lower.ends_with(".msi")
+        || name_lower.ends_with(".msp")
+        || (name_lower.ends_with(".exe")
+            && (name_lower.contains("setup")
+                || name_lower.contains("installer")
+                || name_lower.contains("vcredist")
+                || name_lower.contains("redist")
+                || name_lower.starts_with("ndp")
+                || path_lower.contains("\\downloads\\")));
+
+    if !is_ext_match {
+        return false;
+    }
+
+    if let Some(required_age) = min_age_secs {
+        let now_unix = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if modified_unix == 0 || now_unix.saturating_sub(modified_unix) < required_age {
+            return false;
+        }
+    }
+
+    true
+}
+
+#[derive(Default)]
+struct SweepBuckets {
+    cache_folders: Vec<(PathBuf, u64, usize)>,
+    game_caches: Vec<(PathBuf, u64, usize)>,
+    temp_partial: Vec<(PathBuf, u64)>,
+    dumps_logs: Vec<(PathBuf, u64)>,
+    backups: Vec<(PathBuf, u64)>,
+    installers: Vec<(PathBuf, u64)>,
+}
+
+impl SweepBuckets {
+    fn merge(&mut self, other: SweepBuckets) {
+        self.cache_folders.extend(other.cache_folders);
+        self.game_caches.extend(other.game_caches);
+        self.temp_partial.extend(other.temp_partial);
+        self.dumps_logs.extend(other.dumps_logs);
+        self.backups.extend(other.backups);
+        self.installers.extend(other.installers);
+    }
+}
+
+fn classify_file_into_buckets(
+    path: PathBuf,
+    name_lower: &str,
+    path_lower: &str,
+    size: u64,
+    modified_unix: u64,
+    is_c_drive: bool,
+    buckets: &mut SweepBuckets,
+) {
+    if size == 0 {
+        return;
+    }
+
+    if name_lower.ends_with(".tmp")
+        || name_lower.ends_with(".part")
+        || name_lower.ends_with(".crdownload")
+        || name_lower.starts_with("~$")
+    {
+        buckets.temp_partial.push((path, size));
+    } else if name_lower.ends_with(".dmp")
+        || name_lower.ends_with(".mdmp")
+        || (name_lower.ends_with(".log") && size >= MIN_LOG_FILE_BYTES)
+    {
+        buckets.dumps_logs.push((path, size));
+    } else if name_lower.ends_with(".bak")
+        || name_lower.ends_with(".old")
+        || name_lower.ends_with(".orig")
+    {
+        buckets.backups.push((path, size));
+    } else {
+        let age_req = if is_c_drive { Some(C_INSTALLER_MIN_AGE_SECS) } else { None };
+        let allow_installer_loc = !is_c_drive
+            || path_lower.contains("\\downloads\\")
+            || path_lower.contains("\\desktop\\")
+            || path_lower.matches('\\').count() <= 1;
+
+        if allow_installer_loc && is_installer_file(name_lower, path_lower, modified_unix, age_req) {
+            buckets.installers.push((path, size));
+        }
+    }
+}
+
+fn sweep_from_cached_tree(
+    scan_state: &ScanState,
+    is_c_drive: bool,
+    protected_lower: &[String],
+) -> SweepBuckets {
+    let mut buckets = SweepBuckets::default();
+    let n = scan_state.nodes.len();
+    if n == 0 {
+        return buckets;
+    }
+
+    // Track skipped subtrees (protected folders, dev folders, or already-claimed cache folders)
+    let mut skip_subtree = vec![false; n];
+    for i in 0..n {
+        if let Some(pid) = scan_state.nodes[i].parent_id {
+            if pid < n && skip_subtree[pid] {
+                skip_subtree[i] = true;
+                continue;
+            }
+        }
+
+        let node = &scan_state.nodes[i];
+        let path_lower = normalize_path_lower(&node.path);
+        if is_protected_path(&path_lower, protected_lower) {
+            skip_subtree[i] = true;
+            continue;
+        }
+
+        if is_c_drive && i > 0 {
+            let in_users = path_lower == "c:\\users" || path_lower.starts_with("c:\\users\\");
+            let is_top_level_other = !path_lower.starts_with("c:\\windows")
+                && path_lower.matches('\\').count() == 1;
+            if !in_users && !is_top_level_other && !path_lower.starts_with("c:\\temp") {
+                if path_lower.starts_with("c:\\windows") || path_lower.starts_with("c:\\program") {
+                    skip_subtree[i] = true;
+                    continue;
+                }
+            }
+        }
+
+        if node.is_dir {
+            let name_lower = node.name.to_lowercase();
+            if is_dev_or_vcs_dir(&name_lower) {
+                skip_subtree[i] = true;
+                continue;
+            }
+
+            if !is_c_drive {
+                if path_lower.ends_with("\\steamapps\\downloading")
+                    || path_lower.ends_with("\\steamapps\\shadercache")
+                    || name_lower == ".egstore"
+                {
+                    if node.size > 0 {
+                        let p = PathBuf::from(&node.path);
+                        if p.exists() {
+                            buckets.game_caches.push((p, node.size, node.file_count as usize));
+                        }
+                    }
+                    skip_subtree[i] = true;
+                    continue;
+                }
+
+                if is_cache_folder_name(&name_lower) && node.size > 0 {
+                    let p = PathBuf::from(&node.path);
+                    if p.exists() {
+                        buckets.cache_folders.push((p, node.size, node.file_count as usize));
+                    }
+                    skip_subtree[i] = true;
+                    continue;
+                }
+            }
+        } else {
+            let p = PathBuf::from(&node.path);
+            if p.exists() {
+                let name_lower = node.name.to_lowercase();
+                classify_file_into_buckets(
+                    p,
+                    &name_lower,
+                    &path_lower,
+                    node.size,
+                    node.modified,
+                    is_c_drive,
+                    &mut buckets,
+                );
+            }
+        }
+    }
+
+    buckets
+}
+
+fn sweep_dir_parallel(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    is_c_drive: bool,
+    protected_lower: &[String],
+) -> SweepBuckets {
+    let mut buckets = SweepBuckets::default();
+    if depth > max_depth || !dir.exists() {
+        return buckets;
+    }
+
+    let dir_lower = normalize_path_lower(&dir.to_string_lossy());
+    if depth > 0 && is_protected_path(&dir_lower, protected_lower) {
+        return buckets;
+    }
+
+    let mut subdirs = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return buckets;
+    };
+
+    for entry in entries.flatten() {
+        let entry_path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&entry_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                continue;
+            }
+        }
+
+        let name = entry.file_name().to_string_lossy().to_string();
+        let name_lower = name.to_lowercase();
+        let path_lower = normalize_path_lower(&entry_path.to_string_lossy());
+
+        if is_protected_path(&path_lower, protected_lower) {
+            continue;
+        }
+
+        if meta.is_dir() {
+            if is_dev_or_vcs_dir(&name_lower) {
+                continue;
+            }
+
+            if is_c_drive && depth == 0 {
+                if name_lower == "windows" || name_lower == "programdata" || name_lower == "recovery" {
+                    continue;
+                }
+            }
+
+            if !is_c_drive {
+                if path_lower.ends_with("\\steamapps\\downloading")
+                    || path_lower.ends_with("\\steamapps\\shadercache")
+                    || name_lower == ".egstore"
+                {
+                    let (sz, cnt) = fast_scan_entry(&entry_path, 4, 0);
+                    if sz > 0 {
+                        buckets.game_caches.push((entry_path, sz, cnt));
+                    }
+                    continue;
+                }
+
+                if is_cache_folder_name(&name_lower) {
+                    let (sz, cnt) = fast_scan_entry(&entry_path, 4, 0);
+                    if sz > 0 {
+                        buckets.cache_folders.push((entry_path, sz, cnt));
+                    }
+                    continue;
+                }
+            }
+
+            subdirs.push(entry_path);
+        } else if meta.is_file() {
+            let modified_unix = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            classify_file_into_buckets(
+                entry_path,
+                &name_lower,
+                &path_lower,
+                meta.len(),
+                modified_unix,
+                is_c_drive,
+                &mut buckets,
+            );
+        }
+    }
+
+    if subdirs.len() > 2 && depth <= 2 {
+        let child_buckets: Vec<SweepBuckets> = subdirs
+            .into_par_iter()
+            .map(|sub| sweep_dir_parallel(&sub, depth + 1, max_depth, is_c_drive, protected_lower))
+            .collect();
+        for cb in child_buckets {
+            buckets.merge(cb);
+        }
+    } else {
+        for sub in subdirs {
+            let cb = sweep_dir_parallel(&sub, depth + 1, max_depth, is_c_drive, protected_lower);
+            buckets.merge(cb);
+        }
+    }
+
+    buckets
+}
+
+fn build_file_bucket_category(
+    id: &str,
+    name: &str,
+    description: &str,
+    root_display: &str,
+    mut files: Vec<(PathBuf, u64)>,
+    is_selected: bool,
+    is_safe: bool,
+) -> (CleanCategoryItem, CachedDeepCategory) {
+    files.sort_by_key(|(_, sz)| std::cmp::Reverse(*sz));
+    let total_size: u64 = files.iter().map(|(_, s)| *s).sum();
+    let total_files = files.len();
+
+    let children: Vec<CategoryChildItem> = files
+        .iter()
+        .take(MAX_CHILDREN_DISPLAY)
+        .map(|(p, sz)| CategoryChildItem {
+            name: p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| p.to_string_lossy().to_string()),
+            path: p.to_string_lossy().to_string(),
+            is_dir: false,
+            size_bytes: *sz,
+            file_count: 1,
+        })
+        .collect();
+
+    let purge_targets: Vec<PathBuf> = files.into_iter().map(|(p, _)| p).collect();
+
+    let item = CleanCategoryItem {
+        id: id.to_string(),
+        name: name.to_string(),
+        description: description.to_string(),
+        path: root_display.to_string(),
+        size_bytes: total_size,
+        file_count: total_files,
+        is_selected: is_selected && total_size > 0,
+        is_safe,
+    };
+
+    let cache = CachedDeepCategory {
+        children,
+        purge_targets,
+    };
+
+    (item, cache)
+}
+
+fn build_dir_bucket_category(
+    id: &str,
+    name: &str,
+    description: &str,
+    root_display: &str,
+    mut dirs: Vec<(PathBuf, u64, usize)>,
+    is_selected: bool,
+    is_safe: bool,
+) -> (CleanCategoryItem, CachedDeepCategory) {
+    dirs.sort_by_key(|(_, sz, _)| std::cmp::Reverse(*sz));
+    let total_size: u64 = dirs.iter().map(|(_, s, _)| *s).sum();
+    let total_files: usize = dirs.iter().map(|(_, _, c)| *c).sum();
+
+    let children: Vec<CategoryChildItem> = dirs
+        .iter()
+        .take(MAX_CHILDREN_DISPLAY)
+        .map(|(p, sz, cnt)| CategoryChildItem {
+            name: p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| p.to_string_lossy().to_string()),
+            path: p.to_string_lossy().to_string(),
+            is_dir: true,
+            size_bytes: *sz,
+            file_count: *cnt,
+        })
+        .collect();
+
+    let purge_targets: Vec<PathBuf> = dirs.into_iter().map(|(p, _, _)| p).collect();
+
+    let item = CleanCategoryItem {
+        id: id.to_string(),
+        name: name.to_string(),
+        description: description.to_string(),
+        path: root_display.to_string(),
+        size_bytes: total_size,
+        file_count: total_files,
+        is_selected: is_selected && total_size > 0,
+        is_safe,
+    };
+
+    let cache = CachedDeepCategory {
+        children,
+        purge_targets,
+    };
+
+    (item, cache)
+}
+
+fn gather_c_drive_fixed_specs() -> Vec<FixedCategorySpec> {
+    let local_appdata = std::env::var("LOCALAPPDATA")
+        .unwrap_or_else(|_| "C:\\Users\\Default\\AppData\\Local".to_string());
+    let appdata =
+        std::env::var("APPDATA").unwrap_or_else(|_| "C:\\Users\\Default\\AppData\\Roaming".to_string());
+    let local_low = PathBuf::from(&local_appdata)
+        .parent()
+        .map(|p| p.join("LocalLow"))
+        .unwrap_or_else(|| PathBuf::from("C:\\Users\\Default\\AppData\\LocalLow"));
+    let program_data =
+        std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".to_string());
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let pf_x86 =
+        std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| "C:\\Program Files (x86)".to_string());
+
+    let mut gpu_paths = vec![
+        PathBuf::from(&local_appdata).join("D3DSCache"),
+        PathBuf::from(&local_appdata).join("NVIDIA").join("DXCache"),
+        PathBuf::from(&local_appdata).join("NVIDIA").join("GLCache"),
+        PathBuf::from(&local_appdata).join("NVIDIA").join("OptixCache"),
+        local_low.join("NVIDIA").join("PerDriverVersion").join("DXCache"),
+        PathBuf::from(&program_data).join("NVIDIA Corporation").join("NV_Cache"),
+        PathBuf::from(&local_appdata).join("AMD").join("DxCache"),
+        local_low.join("AMD").join("DxCache"),
+        PathBuf::from(&local_appdata).join("Intel").join("ShaderCache"),
+        local_low.join("Intel").join("ShaderCache"),
+        PathBuf::from(&local_appdata).join("UnrealEngine"),
+        PathBuf::from(&pf_x86).join("Steam").join("steamapps").join("shadercache"),
+    ];
+    gpu_paths.retain(|p| p.exists());
+    if gpu_paths.is_empty() {
+        gpu_paths.push(PathBuf::from(&local_appdata).join("D3DSCache"));
+    }
+
+    vec![
+        FixedCategorySpec {
+            id: "windows_old",
+            name: "Previous Windows Installations".to_string(),
+            description: "Backup of old Windows installations (Windows.old) retained after upgrades",
+            paths: vec![PathBuf::from("C:\\Windows.old")],
+            max_depth: 5,
+            is_selected: false,
+            is_safe: false,
+            thumbcache_only: false,
+        },
+        FixedCategorySpec {
+            id: "gpu_shader_caches",
+            name: "GPU & Engine Shader Caches".to_string(),
+            description: "DirectX, NVIDIA DX/GL/Optix, AMD, Intel, Unreal & Steam shader caches",
+            paths: gpu_paths,
+            max_depth: 4,
+            is_selected: true,
+            is_safe: true,
+            thumbcache_only: false,
+        },
+        FixedCategorySpec {
+            id: "app_updater_caches",
+            name: "App Updater & Staging Caches".to_string(),
+            description: "Squirrel, EdgeUpdate & Google Update download staging caches",
+            paths: vec![
+                PathBuf::from(&local_appdata).join("SquirrelTemp"),
+                PathBuf::from(&local_appdata).join("Microsoft").join("EdgeUpdate").join("Download"),
+                PathBuf::from(&pf_x86).join("Google").join("Update").join("Download"),
+            ],
+            max_depth: 4,
+            is_selected: true,
+            is_safe: true,
+            thumbcache_only: false,
+        },
+        FixedCategorySpec {
+            id: "package_cache",
+            name: "Windows Package Install Caches".to_string(),
+            description: "Cached MSI/EXE installers kept for uninstall or repair",
+            paths: vec![
+                PathBuf::from(&program_data).join("Package Cache"),
+                PathBuf::from(&local_appdata).join("Package Cache"),
+            ],
+            max_depth: 4,
+            is_selected: false,
+            is_safe: false,
+            thumbcache_only: false,
+        },
+        FixedCategorySpec {
+            id: "delivery_opt",
+            name: "Delivery Optimization & Driver Temp".to_string(),
+            description: "Peer-to-peer Windows Update cache and temporary DriverStore staging files",
+            paths: vec![
+                PathBuf::from(&windir)
+                    .join("SoftwareDistribution")
+                    .join("DeliveryOptimization")
+                    .join("Cache"),
+                PathBuf::from(&program_data).join("Microsoft").join("Network").join("Downloader"),
+                PathBuf::from(&windir).join("System32").join("DriverStore").join("Temp"),
+            ],
+            max_depth: 4,
+            is_selected: true,
+            is_safe: true,
+            thumbcache_only: false,
+        },
+        FixedCategorySpec {
+            id: "crash_dumps_kernel",
+            name: "Crash Dumps & Kernel Reports".to_string(),
+            description: "MEMORY.DMP, LiveKernelReports, Minidump & application CrashDumps",
+            paths: vec![
+                PathBuf::from(&windir).join("MEMORY.DMP"),
+                PathBuf::from(&windir).join("LiveKernelReports"),
+                PathBuf::from(&windir).join("Minidump"),
+                PathBuf::from(&local_appdata).join("CrashDumps"),
+            ],
+            max_depth: 3,
+            is_selected: true,
+            is_safe: true,
+            thumbcache_only: false,
+        },
+        FixedCategorySpec {
+            id: "media_app_caches",
+            name: "Creative & Sync App Caches".to_string(),
+            description: "Adobe Media Cache, CapCut cache & OneDrive diagnostic logs",
+            paths: vec![
+                PathBuf::from(&appdata).join("Adobe").join("Common").join("Media Cache"),
+                PathBuf::from(&appdata).join("Adobe").join("Common").join("Media Cache Files"),
+                PathBuf::from(&local_appdata).join("CapCut").join("User Data").join("Cache"),
+                PathBuf::from(&local_appdata).join("OneDrive").join("logs"),
+            ],
+            max_depth: 4,
+            is_selected: true,
+            is_safe: true,
+            thumbcache_only: false,
+        },
+        FixedCategorySpec {
+            id: "prefetch",
+            name: "Windows Prefetch Data".to_string(),
+            description: "Historical application launch optimization traces",
+            paths: vec![PathBuf::from(&windir).join("Prefetch")],
+            max_depth: 2,
+            is_selected: false,
+            is_safe: false,
+            thumbcache_only: false,
+        },
+        FixedCategorySpec {
+            id: "thumb_cache",
+            name: "File Explorer Thumbnail Cache".to_string(),
+            description: "Cached thumbcache_*.db image and video preview databases",
+            paths: vec![PathBuf::from(&local_appdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Explorer")],
+            max_depth: 1,
+            is_selected: false,
+            is_safe: true,
+            thumbcache_only: true,
+        },
+        FixedCategorySpec {
+            id: "recycle_bin",
+            name: "Complete Recycle Bin (C:)".to_string(),
+            description: "Permanently erase all deleted files sitting in the C: Recycle Bin",
+            paths: vec![PathBuf::from("C:\\$Recycle.Bin")],
+            max_depth: 5,
+            is_selected: false,
+            is_safe: false,
+            thumbcache_only: false,
+        },
+    ]
+}
+
+pub fn run_deep_clean_scan(
+    drive: &str,
+    protected_paths: &[String],
+    cached_scan_state: Option<&ScanState>,
+    deep_cache: &DeepCleanCache,
+) -> QuickCleanResult {
+    let start_time = Instant::now();
+    let drive_letter = drive.chars().next().unwrap_or('C').to_ascii_uppercase();
+    let drive_key = format!("{}:\\", drive_letter).to_lowercase();
+    let root_path = PathBuf::from(format!("{}:\\", drive_letter));
+
+    let protected_lower: Vec<String> = protected_paths
+        .iter()
+        .map(|p| normalize_path_lower(p))
+        .filter(|p| !p.is_empty())
+        .collect();
+
+    let mut categories = Vec::new();
+    let mut cache_map: HashMap<String, CachedDeepCategory> = HashMap::new();
+
+    if drive_letter == 'C' {
+        let fixed_specs = gather_c_drive_fixed_specs();
+        let fixed_results: Vec<(CleanCategoryItem, CachedDeepCategory)> = fixed_specs
+            .into_par_iter()
+            .map(scan_fixed_category)
+            .collect();
+
+        for (item, cached) in fixed_results {
+            cache_map.insert(item.id.clone(), cached);
+            categories.push(item);
+        }
+
+        let sweep = if let Some(state) = cached_scan_state {
+            sweep_from_cached_tree(state, true, &protected_lower)
+        } else {
+            sweep_dir_parallel(&root_path, 0, 6, true, &protected_lower)
+        };
+
+        let mut temp_and_dumps = sweep.temp_partial;
+        temp_and_dumps.extend(sweep.dumps_logs);
+        let (item_junk, cache_junk) = build_file_bucket_category(
+            "forgotten_temp_dumps",
+            "Orphaned Temp, Logs & Dumps (C:)",
+            "Temporary files, partial downloads, crash dumps & large logs across user folders",
+            "C:\\Users (and non-system folders)",
+            temp_and_dumps,
+            true,
+            true,
+        );
+        cache_map.insert(item_junk.id.clone(), cache_junk);
+        categories.push(item_junk);
+
+        let (item_bak, cache_bak) = build_file_bucket_category(
+            "old_backups_c",
+            "Old Backups (.bak / .old) (C:)",
+            "Leftover backup and .old/.orig files across user folders",
+            "C:\\Users",
+            sweep.backups,
+            false,
+            false,
+        );
+        cache_map.insert(item_bak.id.clone(), cache_bak);
+        categories.push(item_bak);
+
+        let (item_inst, cache_inst) = build_file_bucket_category(
+            "old_installers_c",
+            "Old Setup Installers & ISOs (30d+)",
+            "Forgotten .msi, .iso, .img & setup installers older than 30 days in Downloads/Desktop",
+            "C:\\Users\\*\\Downloads & Desktop",
+            sweep.installers,
+            false,
+            false,
+        );
+        cache_map.insert(item_inst.id.clone(), cache_inst);
+        categories.push(item_inst);
+    } else {
+        let recycle_spec = FixedCategorySpec {
+            id: "recycle_bin",
+            name: format!("Recycle Bin ({}:)", drive_letter),
+            description: "Permanently erase all deleted files sitting in the Recycle Bin on this drive",
+            paths: vec![root_path.join("$Recycle.Bin")],
+            max_depth: 5,
+            is_selected: false,
+            is_safe: false,
+            thumbcache_only: false,
+        };
+        let (recycle_item, recycle_cache) = scan_fixed_category(recycle_spec);
+        cache_map.insert(recycle_item.id.clone(), recycle_cache);
+        categories.push(recycle_item);
+
+        let sweep = if let Some(state) = cached_scan_state {
+            sweep_from_cached_tree(state, false, &protected_lower)
+        } else {
+            sweep_dir_parallel(&root_path, 0, 7, false, &protected_lower)
+        };
+
+        let root_str = root_path.to_string_lossy().to_string();
+
+        let (item_caches, cache_caches) = build_dir_bucket_category(
+            "drive_cache_folders",
+            &format!("Cache, Temp & Scratch Folders ({}:)", drive_letter),
+            "Temp, tmp, .cache, Logs, CrashDumps & Media/Shader Cache folders across this drive",
+            &root_str,
+            sweep.cache_folders,
+            true,
+            true,
+        );
+        cache_map.insert(item_caches.id.clone(), cache_caches);
+        categories.push(item_caches);
+
+        let (item_games, cache_games) = build_dir_bucket_category(
+            "game_launcher_caches",
+            &format!("Game & Launcher Caches ({}:)", drive_letter),
+            "Aborted Steam downloading staging, Steam shader caches & Epic .egstore caches",
+            &root_str,
+            sweep.game_caches,
+            true,
+            true,
+        );
+        cache_map.insert(item_games.id.clone(), cache_games);
+        categories.push(item_games);
+
+        let (item_tmp, cache_tmp) = build_file_bucket_category(
+            "temp_partial_files",
+            &format!("Temp & Partial Downloads ({}:)", drive_letter),
+            "Orphaned .tmp, .part, .crdownload & stale Office lock (~$) files",
+            &root_str,
+            sweep.temp_partial,
+            true,
+            true,
+        );
+        cache_map.insert(item_tmp.id.clone(), cache_tmp);
+        categories.push(item_tmp);
+
+        let (item_logs, cache_logs) = build_file_bucket_category(
+            "dumps_large_logs",
+            &format!("Crash Dumps & Large Logs ({}:)", drive_letter),
+            "Crash dumps (.dmp, .mdmp) and oversized log files (>= 1 MB)",
+            &root_str,
+            sweep.dumps_logs,
+            true,
+            true,
+        );
+        cache_map.insert(item_logs.id.clone(), cache_logs);
+        categories.push(item_logs);
+
+        let (item_bak, cache_bak) = build_file_bucket_category(
+            "old_backups",
+            &format!("Old Backups & Leftovers ({}:)", drive_letter),
+            "Backup files (.bak, .old, .orig) found on this drive",
+            &root_str,
+            sweep.backups,
+            false,
+            false,
+        );
+        cache_map.insert(item_bak.id.clone(), cache_bak);
+        categories.push(item_bak);
+
+        let (item_inst, cache_inst) = build_file_bucket_category(
+            "installers_isos",
+            &format!("Installers & ISO Disk Images ({}:)", drive_letter),
+            "Forgotten .iso, .img, .msi, .msp & setup installer executables",
+            &root_str,
+            sweep.installers,
+            false,
+            false,
+        );
+        cache_map.insert(item_inst.id.clone(), cache_inst);
+        categories.push(item_inst);
+    }
+
+    // Sort non-empty high-yield categories first so the user sees actionable items immediately
+    categories.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+
+    if let Ok(mut guard) = deep_cache.write() {
+        guard.insert(drive_key, cache_map);
+    }
+
+    let total_size_bytes = categories.iter().map(|c| c.size_bytes).sum();
+    let total_files = categories.iter().map(|c| c.file_count).sum();
+    let elapsed_ms = start_time.elapsed().as_millis() as u64;
+
+    QuickCleanResult {
+        total_size_bytes,
+        total_files,
+        categories,
+        elapsed_ms,
+    }
+}
+
+pub fn get_deep_clean_children(
+    drive: &str,
+    category_id: &str,
+    deep_cache: &DeepCleanCache,
+) -> Vec<CategoryChildItem> {
+    let drive_letter = drive.chars().next().unwrap_or('C').to_ascii_uppercase();
+    let drive_key = format!("{}:\\", drive_letter).to_lowercase();
+
+    if let Ok(guard) = deep_cache.read() {
+        if let Some(drive_map) = guard.get(&drive_key) {
+            if let Some(cat) = drive_map.get(category_id) {
+                return cat.children.clone();
+            }
+        }
+    }
+    Vec::new()
+}
+
+pub fn purge_deep_clean_categories<F>(
+    drive: &str,
+    category_ids: Vec<String>,
+    deep_cache: &DeepCleanCache,
+    purge_dir_contents_fn: F,
+) -> (u64, usize)
+where
+    F: Fn(&Path) -> (u64, usize),
+{
+    let drive_letter = drive.chars().next().unwrap_or('C').to_ascii_uppercase();
+    let drive_key = format!("{}:\\", drive_letter).to_lowercase();
+    let mut total_freed = 0u64;
+    let mut total_removed = 0usize;
+
+    let cached_targets: HashMap<String, Vec<PathBuf>> = deep_cache
+        .read()
+        .ok()
+        .and_then(|g| {
+            g.get(&drive_key).map(|m| {
+                m.iter()
+                    .map(|(k, v)| (k.clone(), v.purge_targets.clone()))
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+
+    let fixed_specs = if drive_letter == 'C' {
+        gather_c_drive_fixed_specs()
+    } else {
+        vec![FixedCategorySpec {
+            id: "recycle_bin",
+            name: String::new(),
+            description: "",
+            paths: vec![PathBuf::from(format!("{}:\\$Recycle.Bin", drive_letter))],
+            max_depth: 5,
+            is_selected: false,
+            is_safe: false,
+            thumbcache_only: false,
+        }]
+    };
+
+    for cat_id in category_ids {
+        if let Some(targets) = cached_targets.get(&cat_id) {
+            if !targets.is_empty() {
+                for target in targets {
+                    if !target.exists() {
+                        continue;
+                    }
+                    if target.is_dir() {
+                        let (f, c) = purge_dir_contents_fn(target);
+                        let _ = std::fs::remove_dir_all(target);
+                        total_freed += f;
+                        total_removed += c;
+                    } else if let Ok(meta) = target.metadata() {
+                        let len = meta.len();
+                        if std::fs::remove_file(target).is_ok() {
+                            total_freed += len;
+                            total_removed += 1;
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+
+        if let Some(spec) = fixed_specs.iter().find(|s| s.id == cat_id.as_str()) {
+            for p in &spec.paths {
+                if !p.exists() {
+                    continue;
+                }
+                if spec.thumbcache_only {
+                    if let Ok(entries) = std::fs::read_dir(p) {
+                        for entry in entries.flatten() {
+                            let lower = entry.file_name().to_string_lossy().to_lowercase();
+                            if lower.starts_with("thumbcache_") && lower.ends_with(".db") {
+                                if let Ok(meta) = entry.metadata() {
+                                    let len = meta.len();
+                                    if std::fs::remove_file(entry.path()).is_ok() {
+                                        total_freed += len;
+                                        total_removed += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if p.is_file() {
+                    if let Ok(meta) = p.metadata() {
+                        let len = meta.len();
+                        if std::fs::remove_file(p).is_ok() {
+                            total_freed += len;
+                            total_removed += 1;
+                        }
+                    }
+                } else {
+                    let (f, c) = purge_dir_contents_fn(p);
+                    total_freed += f;
+                    total_removed += c;
+                }
+            }
+        }
+    }
+
+    (total_freed, total_removed)
+}
