@@ -114,12 +114,20 @@ fn resolve_user_data_dir(def: &ChromiumBrowserDef) -> PathBuf {
 }
 
 #[cfg(windows)]
-fn scan_dir_with_retention(dir: &Path, cutoff_ft: Option<u64>, skip_metadata_json: bool) -> ScanMetrics {
+fn scan_dir_with_retention_filtered(
+    dir: &Path,
+    cutoff_ft: Option<u64>,
+    skip_metadata_json: bool,
+    protected_lower: &[String],
+) -> ScanMetrics {
     if !dir.exists() {
         return ScanMetrics::default();
     }
-
     let dir_str = dir.to_string_lossy();
+    if crate::deep_clean::path_matches_protected(&dir_str, protected_lower) {
+        return ScanMetrics::default();
+    }
+
     let mut search_pattern = String::with_capacity(dir_str.len() + 3);
     search_pattern.push_str(&dir_str);
     if !dir_str.ends_with('\\') && !dir_str.ends_with('/') {
@@ -166,9 +174,19 @@ fn scan_dir_with_retention(dir: &Path, cutoff_ft: Option<u64>, skip_metadata_jso
             let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 
             if let Ok(name) = String::from_utf16(&find_data.cFileName[..name_len]) {
+                let entry_path = dir.join(&name);
+                if crate::deep_clean::path_matches_protected(
+                    &entry_path.to_string_lossy(),
+                    protected_lower,
+                ) {
+                    if unsafe { FindNextFileW(handle, &mut find_data) } == 0 {
+                        break;
+                    }
+                    continue;
+                }
                 if is_dir {
                     if !is_reparse {
-                        subdirs.push(dir.join(name));
+                        subdirs.push(entry_path);
                     }
                 } else {
                     if skip_metadata_json && name.eq_ignore_ascii_case("metadata.json") {
@@ -204,24 +222,39 @@ fn scan_dir_with_retention(dir: &Path, cutoff_ft: Option<u64>, skip_metadata_jso
     }
 
     for sub in subdirs {
-        metrics.merge(scan_dir_with_retention(&sub, cutoff_ft, false));
+        metrics.merge(scan_dir_with_retention_filtered(
+            &sub,
+            cutoff_ft,
+            false,
+            protected_lower,
+        ));
     }
 
     metrics
 }
 
 #[cfg(not(windows))]
-fn scan_dir_with_retention(dir: &Path, _cutoff_ft: Option<u64>, skip_metadata_json: bool) -> ScanMetrics {
-    if !dir.exists() {
+fn scan_dir_with_retention_filtered(
+    dir: &Path,
+    _cutoff_ft: Option<u64>,
+    skip_metadata_json: bool,
+    protected_lower: &[String],
+) -> ScanMetrics {
+    if !dir.exists()
+        || crate::deep_clean::path_matches_protected(&dir.to_string_lossy(), protected_lower)
+    {
         return ScanMetrics::default();
     }
     let mut metrics = ScanMetrics::default();
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let p = entry.path();
+            if crate::deep_clean::path_matches_protected(&p.to_string_lossy(), protected_lower) {
+                continue;
+            }
             if let Ok(meta) = entry.metadata() {
                 if meta.is_dir() {
-                    metrics.merge(scan_dir_with_retention(&p, None, false));
+                    metrics.merge(scan_dir_with_retention_filtered(&p, None, false, protected_lower));
                 } else {
                     let name = entry.file_name().to_string_lossy().to_string();
                     if skip_metadata_json && name.eq_ignore_ascii_case("metadata.json") {
@@ -239,12 +272,23 @@ fn scan_dir_with_retention(dir: &Path, _cutoff_ft: Option<u64>, skip_metadata_js
     metrics
 }
 
+fn scan_dir_with_retention(dir: &Path, cutoff_ft: Option<u64>, skip_metadata_json: bool) -> ScanMetrics {
+    scan_dir_with_retention_filtered(dir, cutoff_ft, skip_metadata_json, &[])
+}
+
 #[cfg(windows)]
-fn scan_file_with_retention(file_path: &Path, cutoff_ft: Option<u64>) -> ScanMetrics {
+fn scan_file_with_retention(
+    file_path: &Path,
+    cutoff_ft: Option<u64>,
+    protected_lower: &[String],
+) -> ScanMetrics {
     if !file_path.exists() || !file_path.is_file() {
         return ScanMetrics::default();
     }
     let path_str = file_path.to_string_lossy();
+    if crate::deep_clean::path_matches_protected(&path_str, protected_lower) {
+        return ScanMetrics::default();
+    }
     let mut wide: Vec<u16> = path_str.encode_utf16().collect();
     wide.push(0);
 
@@ -283,7 +327,14 @@ fn scan_file_with_retention(file_path: &Path, cutoff_ft: Option<u64>) -> ScanMet
 }
 
 #[cfg(not(windows))]
-fn scan_file_with_retention(file_path: &Path, _cutoff_ft: Option<u64>) -> ScanMetrics {
+fn scan_file_with_retention(
+    file_path: &Path,
+    _cutoff_ft: Option<u64>,
+    protected_lower: &[String],
+) -> ScanMetrics {
+    if crate::deep_clean::path_matches_protected(&file_path.to_string_lossy(), protected_lower) {
+        return ScanMetrics::default();
+    }
     if let Ok(meta) = file_path.metadata() {
         if meta.is_file() {
             let sz = meta.len();
@@ -298,16 +349,28 @@ fn scan_file_with_retention(file_path: &Path, _cutoff_ft: Option<u64>) -> ScanMe
     ScanMetrics::default()
 }
 
-fn scan_paths_combined(paths: &[PathBuf], cutoff_ft: Option<u64>, skip_metadata_json: bool) -> ScanMetrics {
+fn scan_paths_combined(
+    paths: &[PathBuf],
+    cutoff_ft: Option<u64>,
+    skip_metadata_json: bool,
+    protected_lower: &[String],
+) -> ScanMetrics {
     let mut combined = ScanMetrics::default();
     for p in paths {
-        if !p.exists() {
+        if !p.exists()
+            || crate::deep_clean::path_matches_protected(&p.to_string_lossy(), protected_lower)
+        {
             continue;
         }
         if p.is_dir() {
-            combined.merge(scan_dir_with_retention(p, cutoff_ft, skip_metadata_json));
+            combined.merge(scan_dir_with_retention_filtered(
+                p,
+                cutoff_ft,
+                skip_metadata_json,
+                protected_lower,
+            ));
         } else {
-            combined.merge(scan_file_with_retention(p, cutoff_ft));
+            combined.merge(scan_file_with_retention(p, cutoff_ft, protected_lower));
         }
     }
     combined
@@ -588,13 +651,20 @@ fn push_target_if_nonempty(
     can_delete: bool,
     can_compress: bool,
     is_stale_crx_only: bool,
+    protected_lower: &[String],
 ) {
-    let existing: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
+    let existing: Vec<PathBuf> = paths
+        .into_iter()
+        .filter(|p| {
+            p.exists()
+                && !crate::deep_clean::path_matches_protected(&p.to_string_lossy(), protected_lower)
+        })
+        .collect();
     if existing.is_empty() {
         return;
     }
 
-    let metrics = scan_paths_combined(&existing, cutoff_ft, is_stale_crx_only);
+    let metrics = scan_paths_combined(&existing, cutoff_ft, is_stale_crx_only, protected_lower);
     if metrics.total_bytes == 0 && metrics.total_files == 0 {
         return;
     }
@@ -635,18 +705,26 @@ fn collect_profile_origin_hogs(
     profile_dir: &str,
     profile_name: &str,
     profile_path: &Path,
+    protected_lower: &[String],
 ) -> Vec<BrowserOriginHog> {
     let mut hogs = Vec::new();
     const MIN_HOG_BYTES: u64 = 512 * 1024;
 
     // 1. Service Worker CacheStorage (safe to clear per-origin)
     let cs_dir = profile_path.join("Service Worker").join("CacheStorage");
-    if cs_dir.exists() {
+    if cs_dir.exists()
+        && !crate::deep_clean::path_matches_protected(&cs_dir.to_string_lossy(), protected_lower)
+    {
         if let Ok(entries) = std::fs::read_dir(&cs_dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                if p.is_dir() {
-                    let m = scan_dir_with_retention(&p, None, false);
+                if p.is_dir()
+                    && !crate::deep_clean::path_matches_protected(
+                        &p.to_string_lossy(),
+                        protected_lower,
+                    )
+                {
+                    let m = scan_dir_with_retention_filtered(&p, None, false, protected_lower);
                     if m.total_bytes >= MIN_HOG_BYTES {
                         let origin = extract_origin_from_cache_storage_index(&p);
                         hogs.push(BrowserOriginHog {
@@ -669,14 +747,21 @@ fn collect_profile_origin_hogs(
 
     // 2. IndexedDB (site database — protected unless manually cleared)
     let idb_dir = profile_path.join("IndexedDB");
-    if idb_dir.exists() {
+    if idb_dir.exists()
+        && !crate::deep_clean::path_matches_protected(&idb_dir.to_string_lossy(), protected_lower)
+    {
         if let Ok(entries) = std::fs::read_dir(&idb_dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                if p.is_dir() {
+                if p.is_dir()
+                    && !crate::deep_clean::path_matches_protected(
+                        &p.to_string_lossy(),
+                        protected_lower,
+                    )
+                {
                     let folder = entry.file_name().to_string_lossy().to_string();
                     if folder.ends_with(".indexeddb.leveldb") || folder.ends_with(".indexeddb.blob") {
-                        let m = scan_dir_with_retention(&p, None, false);
+                        let m = scan_dir_with_retention_filtered(&p, None, false, protected_lower);
                         if m.total_bytes >= MIN_HOG_BYTES {
                             let origin = parse_indexeddb_origin_name(&folder);
                             hogs.push(BrowserOriginHog {
@@ -705,6 +790,7 @@ fn scan_browser_instance(
     browser: ChromiumBrowserDef,
     cutoff_ft: Option<u64>,
     now_unix: u64,
+    protected_lower: &[String],
 ) -> Option<(
     BrowserInstanceInfo,
     Vec<BrowserCacheTarget>,
@@ -712,6 +798,9 @@ fn scan_browser_instance(
 )> {
     let user_data = resolve_user_data_dir(&browser);
     if !user_data.exists() || !user_data.is_dir() {
+        return None;
+    }
+    if crate::deep_clean::path_matches_protected(&user_data.to_string_lossy(), protected_lower) {
         return None;
     }
 
@@ -747,152 +836,165 @@ fn scan_browser_instance(
 
             let mut p_targets = Vec::new();
 
-            // Tier 1: Safe Caches
-            push_target_if_nonempty(
-                &mut p_targets,
-                &browser,
-                &prof_dir,
-                &display_name,
-                "http_cache",
-                "HTTP Disk & Media Cache",
-                "Temporary cached web images, scripts, and pages; regenerated automatically",
-                vec![prof_path.join("Cache"), prof_path.join("Media Cache")],
-                "safe",
-                cutoff_ft,
-                true,
-                true,
-                false,
-                false,
-            );
+            if !crate::deep_clean::path_matches_protected(
+                &prof_path.to_string_lossy(),
+                protected_lower,
+            ) {
+                // Tier 1: Safe Caches
+                push_target_if_nonempty(
+                    &mut p_targets,
+                    &browser,
+                    &prof_dir,
+                    &display_name,
+                    "http_cache",
+                    "HTTP Disk & Media Cache",
+                    "Temporary cached web images, scripts, and pages; regenerated automatically",
+                    vec![prof_path.join("Cache"), prof_path.join("Media Cache")],
+                    "safe",
+                    cutoff_ft,
+                    true,
+                    true,
+                    false,
+                    false,
+                    protected_lower,
+                );
 
-            push_target_if_nonempty(
-                &mut p_targets,
-                &browser,
-                &prof_dir,
-                &display_name,
-                "code_cache",
-                "V8 JavaScript & WASM Code Cache",
-                "Compiled V8 bytecode caches for faster repeat page loads; 100% safe to clear",
-                vec![prof_path.join("Code Cache")],
-                "safe",
-                cutoff_ft,
-                true,
-                true,
-                false,
-                false,
-            );
+                push_target_if_nonempty(
+                    &mut p_targets,
+                    &browser,
+                    &prof_dir,
+                    &display_name,
+                    "code_cache",
+                    "V8 JavaScript & WASM Code Cache",
+                    "Compiled V8 bytecode caches for faster repeat page loads; 100% safe to clear",
+                    vec![prof_path.join("Code Cache")],
+                    "safe",
+                    cutoff_ft,
+                    true,
+                    true,
+                    false,
+                    false,
+                    protected_lower,
+                );
 
-            push_target_if_nonempty(
-                &mut p_targets,
-                &browser,
-                &prof_dir,
-                &display_name,
-                "service_worker",
-                "Service Worker Asset & Script Cache",
-                "Cached PWA assets & scripts (CacheStorage + ScriptCache); preserves SW registrations",
-                vec![
-                    prof_path.join("Service Worker").join("CacheStorage"),
-                    prof_path.join("Service Worker").join("ScriptCache"),
-                ],
-                "safe",
-                cutoff_ft,
-                true,
-                true,
-                false,
-                false,
-            );
+                push_target_if_nonempty(
+                    &mut p_targets,
+                    &browser,
+                    &prof_dir,
+                    &display_name,
+                    "service_worker",
+                    "Service Worker Asset & Script Cache",
+                    "Cached PWA assets & scripts (CacheStorage + ScriptCache); preserves SW registrations",
+                    vec![
+                        prof_path.join("Service Worker").join("CacheStorage"),
+                        prof_path.join("Service Worker").join("ScriptCache"),
+                    ],
+                    "safe",
+                    cutoff_ft,
+                    true,
+                    true,
+                    false,
+                    false,
+                    protected_lower,
+                );
 
-            push_target_if_nonempty(
-                &mut p_targets,
-                &browser,
-                &prof_dir,
-                &display_name,
-                "gpu_cache",
-                "GPU & WebGPU Shader Cache",
-                "Compiled graphics and WebGPU/Dawn shader binaries for this profile",
-                vec![
-                    prof_path.join("GPUCache"),
-                    prof_path.join("DawnWebGPUCache"),
-                    prof_path.join("DawnGraphiteCache"),
-                    prof_path.join("GrShaderCache"),
-                    prof_path.join("GraphiteDawnCache"),
-                ],
-                "safe",
-                cutoff_ft,
-                true,
-                true,
-                false,
-                false,
-            );
+                push_target_if_nonempty(
+                    &mut p_targets,
+                    &browser,
+                    &prof_dir,
+                    &display_name,
+                    "gpu_cache",
+                    "GPU & WebGPU Shader Cache",
+                    "Compiled graphics and WebGPU/Dawn shader binaries for this profile",
+                    vec![
+                        prof_path.join("GPUCache"),
+                        prof_path.join("DawnWebGPUCache"),
+                        prof_path.join("DawnGraphiteCache"),
+                        prof_path.join("GrShaderCache"),
+                        prof_path.join("GraphiteDawnCache"),
+                    ],
+                    "safe",
+                    cutoff_ft,
+                    true,
+                    true,
+                    false,
+                    false,
+                    protected_lower,
+                );
 
-            push_target_if_nonempty(
-                &mut p_targets,
-                &browser,
-                &prof_dir,
-                &display_name,
-                "shared_dict",
-                "Shared Compression Dictionaries",
-                "HTTP Brotli/Zstd shared compression dictionaries cached from websites",
-                vec![prof_path.join("Shared Dictionary")],
-                "safe",
-                cutoff_ft,
-                true,
-                true,
-                false,
-                false,
-            );
+                push_target_if_nonempty(
+                    &mut p_targets,
+                    &browser,
+                    &prof_dir,
+                    &display_name,
+                    "shared_dict",
+                    "Shared Compression Dictionaries",
+                    "HTTP Brotli/Zstd shared compression dictionaries cached from websites",
+                    vec![prof_path.join("Shared Dictionary")],
+                    "safe",
+                    cutoff_ft,
+                    true,
+                    true,
+                    false,
+                    false,
+                    protected_lower,
+                );
 
-            // Tier 3: Protected Site Data & Extensions (never auto-selected)
-            push_target_if_nonempty(
-                &mut p_targets,
-                &browser,
-                &prof_dir,
-                &display_name,
-                "indexeddb",
-                "Site IndexedDB Databases",
-                "Offline web-app databases (e.g., Docs, Notion, Discord, YouTube); clearing may reset app state",
-                vec![prof_path.join("IndexedDB")],
-                "site_data",
-                cutoff_ft,
-                false,
-                true,
-                true,
-                false,
-            );
+                // Tier 3: Protected Site Data & Extensions (never auto-selected)
+                push_target_if_nonempty(
+                    &mut p_targets,
+                    &browser,
+                    &prof_dir,
+                    &display_name,
+                    "indexeddb",
+                    "Site IndexedDB Databases",
+                    "Offline web-app databases (e.g., Docs, Notion, Discord, YouTube); clearing may reset app state",
+                    vec![prof_path.join("IndexedDB")],
+                    "site_data",
+                    cutoff_ft,
+                    false,
+                    true,
+                    true,
+                    false,
+                    protected_lower,
+                );
 
-            push_target_if_nonempty(
-                &mut p_targets,
-                &browser,
-                &prof_dir,
-                &display_name,
-                "file_system",
-                "Web File System Sandbox",
-                "Origin-private file system storage used by web downloads/editors (e.g., Mega, Figma)",
-                vec![prof_path.join("File System")],
-                "site_data",
-                cutoff_ft,
-                false,
-                true,
-                true,
-                false,
-            );
+                push_target_if_nonempty(
+                    &mut p_targets,
+                    &browser,
+                    &prof_dir,
+                    &display_name,
+                    "file_system",
+                    "Web File System Sandbox",
+                    "Origin-private file system storage used by web downloads/editors (e.g., Mega, Figma)",
+                    vec![prof_path.join("File System")],
+                    "site_data",
+                    cutoff_ft,
+                    false,
+                    true,
+                    true,
+                    false,
+                    protected_lower,
+                );
 
-            push_target_if_nonempty(
-                &mut p_targets,
-                &browser,
-                &prof_dir,
-                &display_name,
-                "extensions",
-                "Installed Extensions Payload",
-                "Installed Chrome extensions code (read-only inspection; supports NTFS LZX compression)",
-                vec![prof_path.join("Extensions")],
-                "site_data",
-                None,
-                false,
-                false,
-                true,
-                false,
-            );
+                push_target_if_nonempty(
+                    &mut p_targets,
+                    &browser,
+                    &prof_dir,
+                    &display_name,
+                    "extensions",
+                    "Installed Extensions Payload",
+                    "Installed Chrome extensions code (read-only inspection; supports NTFS LZX compression)",
+                    vec![prof_path.join("Extensions")],
+                    "site_data",
+                    None,
+                    false,
+                    false,
+                    true,
+                    false,
+                    protected_lower,
+                );
+            }
 
             let safe_cache_bytes: u64 = p_targets
                 .iter()
@@ -910,7 +1012,13 @@ fn scan_browser_instance(
                 .map(|t| t.size_bytes)
                 .sum();
 
-            let hogs = collect_profile_origin_hogs(&browser, &prof_dir, &display_name, &prof_path);
+            let hogs = collect_profile_origin_hogs(
+                &browser,
+                &prof_dir,
+                &display_name,
+                &prof_path,
+                protected_lower,
+            );
 
             let summary = BrowserProfileSummary {
                 browser_id: browser.id.to_string(),
@@ -958,6 +1066,7 @@ fn scan_browser_instance(
         true,
         false,
         false,
+        protected_lower,
     );
 
     push_target_if_nonempty(
@@ -981,6 +1090,7 @@ fn scan_browser_instance(
         true,
         false,
         false,
+        protected_lower,
     );
 
     // Tier 2: Caution / Re-downloadable Components & Models
@@ -999,6 +1109,7 @@ fn scan_browser_instance(
         true,
         true,
         true,
+        protected_lower,
     );
 
     push_target_if_nonempty(
@@ -1022,6 +1133,7 @@ fn scan_browser_instance(
         true,
         true,
         false,
+        protected_lower,
     );
 
     profiles.sort_by_key(|p| std::cmp::Reverse(p.total_bytes));
@@ -1059,7 +1171,11 @@ fn scan_browser_instance(
 }
 
 #[tauri::command]
-pub async fn browser_cache_scan(retention_days: Option<u32>) -> Result<BrowserCacheScanResult, String> {
+pub async fn browser_cache_scan(
+    retention_days: Option<u32>,
+    protected_paths: Option<Vec<String>>,
+) -> Result<BrowserCacheScanResult, String> {
+    let prot_lower = crate::deep_clean::normalize_protected_rules(protected_paths);
     tauri::async_runtime::spawn_blocking(move || {
         let start = std::time::Instant::now();
         let ret_days = retention_days.unwrap_or(0);
@@ -1072,7 +1188,7 @@ pub async fn browser_cache_scan(retention_days: Option<u32>) -> Result<BrowserCa
             Vec<BrowserOriginHog>,
         )> = CHROMIUM_BROWSERS
             .par_iter()
-            .filter_map(|&def| scan_browser_instance(def, cutoff_ft, now_unix))
+            .filter_map(|&def| scan_browser_instance(def, cutoff_ft, now_unix, &prot_lower))
             .collect();
 
         let mut browsers = Vec::new();
@@ -1262,13 +1378,60 @@ fn file_matches_cutoff(_meta: &std::fs::Metadata, _cutoff_ft: Option<u64>) -> bo
     true
 }
 
+fn is_excluded_exact_or_ancestor(path_str: &str, excluded_lower: &HashSet<String>) -> bool {
+    if excluded_lower.is_empty() {
+        return false;
+    }
+    let norm = crate::deep_clean::normalize_path_lower(path_str);
+    if excluded_lower.contains(&norm) {
+        return true;
+    }
+    for anc in Path::new(path_str).ancestors() {
+        let a_norm = crate::deep_clean::normalize_path_lower(&anc.to_string_lossy());
+        if !a_norm.is_empty() && excluded_lower.contains(&a_norm) {
+            return true;
+        }
+    }
+    false
+}
+
+fn dir_contains_protected(path: &Path, max_depth: usize, protected_lower: &[String]) -> bool {
+    if protected_lower.is_empty() || max_depth == 0 {
+        return false;
+    }
+    if crate::deep_clean::path_matches_protected(&path.to_string_lossy(), protected_lower) {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let ep = entry.path();
+        if crate::deep_clean::path_matches_protected(&ep.to_string_lossy(), protected_lower) {
+            return true;
+        }
+        if ep.is_dir() && dir_contains_protected(&ep, max_depth - 1, protected_lower) {
+            return true;
+        }
+    }
+    false
+}
+
 fn purge_dir_contents_safe(
     dir: &Path,
     cutoff_ft: Option<u64>,
     skip_metadata_json: bool,
     remove_empty_subdirs: bool,
+    excluded_lower: &HashSet<String>,
+    protected_lower: &[String],
 ) -> PurgeStats {
     if !dir.exists() || !dir.is_dir() {
+        return PurgeStats::default();
+    }
+    let dir_str = dir.to_string_lossy().to_string();
+    if is_excluded_exact_or_ancestor(&dir_str, excluded_lower)
+        || crate::deep_clean::path_matches_protected(&dir_str, protected_lower)
+    {
         return PurgeStats::default();
     }
     let mut stats = PurgeStats::default();
@@ -1276,6 +1439,12 @@ fn purge_dir_contents_safe(
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let p = entry.path();
+            let p_str = p.to_string_lossy().to_string();
+            if is_excluded_exact_or_ancestor(&p_str, excluded_lower)
+                || crate::deep_clean::path_matches_protected(&p_str, protected_lower)
+            {
+                continue;
+            }
             let name = entry.file_name().to_string_lossy().to_string();
             if skip_metadata_json && name.eq_ignore_ascii_case("metadata.json") {
                 continue;
@@ -1289,7 +1458,14 @@ fn purge_dir_contents_safe(
             }
 
             if meta.is_dir() {
-                let sub = purge_dir_contents_safe(&p, cutoff_ft, false, true);
+                let sub = purge_dir_contents_safe(
+                    &p,
+                    cutoff_ft,
+                    false,
+                    true,
+                    excluded_lower,
+                    protected_lower,
+                );
                 stats.merge(sub);
                 if remove_empty_subdirs {
                     let _ = std::fs::remove_dir(&p);
@@ -1310,7 +1486,19 @@ fn purge_dir_contents_safe(
     stats
 }
 
-fn purge_single_target_path(path: &Path, cutoff_ft: Option<u64>, remove_root_dir: bool) -> PurgeStats {
+fn purge_single_target_path(
+    path: &Path,
+    cutoff_ft: Option<u64>,
+    remove_root_dir: bool,
+    excluded_lower: &HashSet<String>,
+    protected_lower: &[String],
+) -> PurgeStats {
+    let p_str = path.to_string_lossy().to_string();
+    if is_excluded_exact_or_ancestor(&p_str, excluded_lower)
+        || crate::deep_clean::path_matches_protected(&p_str, protected_lower)
+    {
+        return PurgeStats::default();
+    }
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return PurgeStats::default();
     };
@@ -1318,8 +1506,7 @@ fn purge_single_target_path(path: &Path, cutoff_ft: Option<u64>, remove_root_dir
         return PurgeStats::default();
     }
 
-    let norm = path
-        .to_string_lossy()
+    let norm = p_str
         .to_ascii_lowercase()
         .replace('/', "\\")
         .trim_end_matches('\\')
@@ -1327,7 +1514,14 @@ fn purge_single_target_path(path: &Path, cutoff_ft: Option<u64>, remove_root_dir
     let skip_meta = norm.ends_with("component_crx_cache");
 
     if meta.is_dir() {
-        let stats = purge_dir_contents_safe(path, cutoff_ft, skip_meta, true);
+        let stats = purge_dir_contents_safe(
+            path,
+            cutoff_ft,
+            skip_meta,
+            true,
+            excluded_lower,
+            protected_lower,
+        );
         if remove_root_dir {
             let _ = std::fs::remove_dir(path);
         }
@@ -1359,7 +1553,10 @@ pub async fn browser_cache_purge(
     paths: Vec<String>,
     retention_days: Option<u32>,
     remove_origin_dirs: Option<bool>,
+    protected_paths: Option<Vec<String>>,
 ) -> Result<BrowserCachePurgeResult, String> {
+    let prot_lower = crate::deep_clean::normalize_protected_rules(protected_paths);
+    let empty_excl = HashSet::new();
     let unique_paths: Vec<String> = paths
         .into_iter()
         .collect::<HashSet<String>>()
@@ -1373,7 +1570,15 @@ pub async fn browser_cache_purge(
 
         let total_stats: PurgeStats = paths_for_task
             .into_par_iter()
-            .map(|p_str| purge_single_target_path(Path::new(&p_str), cutoff_ft, remove_root))
+            .map(|p_str| {
+                purge_single_target_path(
+                    Path::new(&p_str),
+                    cutoff_ft,
+                    remove_root,
+                    &empty_excl,
+                    &prot_lower,
+                )
+            })
             .reduce(PurgeStats::default, |mut acc, s| {
                 acc.merge(s);
                 acc
@@ -1424,7 +1629,11 @@ pub async fn browser_cache_purge(
 }
 
 #[tauri::command]
-pub async fn browser_cache_compress(paths: Vec<String>) -> Result<(usize, u64, String), String> {
+pub async fn browser_cache_compress(
+    paths: Vec<String>,
+    protected_paths: Option<Vec<String>>,
+) -> Result<(usize, u64, String), String> {
+    let prot_lower = crate::deep_clean::normalize_protected_rules(protected_paths);
     tauri::async_runtime::spawn_blocking(move || {
         #[cfg(windows)]
         {
@@ -1435,6 +1644,9 @@ pub async fn browser_cache_compress(paths: Vec<String>) -> Result<(usize, u64, S
             let mut original_bytes = 0u64;
 
             for p_str in paths {
+                if crate::deep_clean::path_matches_protected(&p_str, &prot_lower) {
+                    continue;
+                }
                 let p = Path::new(&p_str);
                 let Ok(meta) = std::fs::symlink_metadata(p) else {
                     continue;
@@ -1442,11 +1654,14 @@ pub async fn browser_cache_compress(paths: Vec<String>) -> Result<(usize, u64, S
                 if meta.file_type().is_symlink() || !is_allowed_chromium_cleanup_path(p, true) {
                     continue;
                 }
+                if meta.is_dir() && dir_contains_protected(p, 24, &prot_lower) {
+                    continue;
+                }
 
                 let m = if meta.is_dir() {
-                    scan_dir_with_retention(p, None, false)
+                    scan_dir_with_retention_filtered(p, None, false, &prot_lower)
                 } else {
-                    scan_file_with_retention(p, None)
+                    scan_file_with_retention(p, None, &prot_lower)
                 };
 
                 let mut cmd = std::process::Command::new("compact.exe");
@@ -1619,9 +1834,9 @@ pub fn scan_quick_clean_browser_caches(protected_lower: &[String]) -> (u64, usiz
         .par_iter()
         .map(|(_, p)| {
             let m = if p.is_dir() {
-                scan_dir_with_retention(p, None, false)
+                scan_dir_with_retention_filtered(p, None, false, protected_lower)
             } else {
-                scan_file_with_retention(p, None)
+                scan_file_with_retention(p, None, protected_lower)
             };
             (m.total_bytes, m.total_files)
         })
@@ -1643,15 +1858,14 @@ pub fn purge_quick_clean_browser_caches(
         .into_iter()
         .filter(|(_, p)| {
             let p_str = p.to_string_lossy().to_string();
-            let p_norm = crate::deep_clean::normalize_path_lower(&p_str);
-            !excluded_lower.contains(&p_norm)
+            !is_excluded_exact_or_ancestor(&p_str, excluded_lower)
                 && !crate::deep_clean::path_matches_protected(&p_str, protected_lower)
         })
         .collect();
     let results: Vec<(u64, usize, Option<String>)> = entries
         .into_par_iter()
         .map(|(_, p)| {
-            let s = purge_single_target_path(&p, None, false);
+            let s = purge_single_target_path(&p, None, false, excluded_lower, protected_lower);
             let touched = if s.removed_files > 0 {
                 Some(p.to_string_lossy().to_string())
             } else {
@@ -1689,9 +1903,9 @@ pub fn list_quick_clean_browser_cache_children(
         .into_par_iter()
         .filter_map(|(name, p)| {
             let m = if p.is_dir() {
-                scan_dir_with_retention(&p, None, false)
+                scan_dir_with_retention_filtered(&p, None, false, &prot_lower)
             } else {
-                scan_file_with_retention(&p, None)
+                scan_file_with_retention(&p, None, &prot_lower)
             };
             if m.total_bytes == 0 {
                 return None;

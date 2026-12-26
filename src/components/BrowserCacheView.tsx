@@ -43,6 +43,7 @@ interface BrowserCacheViewProps {
   onPurgeSelectedOrigins: (paths: string[]) => void;
   onCompressPaths: (paths: string[]) => void;
   onCloseBrowser: (browserId: string) => void;
+  protectedPaths?: string[];
 }
 
 type BrowserCacheStage = 'safe' | 'caution' | 'origins' | 'site_data' | 'profiles';
@@ -68,6 +69,7 @@ export const BrowserCacheView: React.FC<BrowserCacheViewProps> = ({
   onPurgeSelectedOrigins,
   onCompressPaths,
   onCloseBrowser,
+  protectedPaths,
 }) => {
   const [activeStage, setActiveStage] = useState<BrowserCacheStage>('safe');
   const [browserFilter, setBrowserFilter] = useState<string>('all');
@@ -97,7 +99,10 @@ export const BrowserCacheView: React.FC<BrowserCacheViewProps> = ({
       try {
         const batches = await Promise.all(
           target.paths.map((p) =>
-            invoke<CategoryChildItem[]>('list_category_children', { path: p }).catch(() => [])
+            invoke<CategoryChildItem[]>('list_category_children', {
+              path: p,
+              protectedPaths,
+            }).catch(() => [])
           )
         );
         if (latestResultRef.current !== resultSnapshot) return;
@@ -606,12 +611,20 @@ export const BrowserCacheView: React.FC<BrowserCacheViewProps> = ({
         </div>
 
         {/* Transparent Status / Purge Message Banner */}
-        {purgeResultMsg && (
-          <div className="browser-message-banner">
-            <CheckCircle2 size={15} />
-            <span>{purgeResultMsg}</span>
-          </div>
-        )}
+        {purgeResultMsg && (() => {
+          const isAlert =
+            /^(failed|scan failed|no files were|no items could|cannot )/i.test(purgeResultMsg.trim()) ||
+            /skipped \d+ locked|still has \d+ background/i.test(purgeResultMsg);
+          return (
+            <div
+              className="browser-message-banner"
+              style={isAlert ? { borderColor: '#f59e0b', color: '#fde68a' } : undefined}
+            >
+              {isAlert ? <AlertTriangle size={15} /> : <CheckCircle2 size={15} />}
+              <span>{purgeResultMsg}</span>
+            </div>
+          );
+        })()}
 
         {/* Transparent Scrollable Canvas Content */}
         <div className="clean-items-scroll">

@@ -207,6 +207,258 @@ pub fn path_matches_protected(path: &str, protected_lower: &[String]) -> bool {
     })
 }
 
+fn has_matching_descendant(
+    path: &Path,
+    max_depth: usize,
+    excluded_set: &HashSet<String>,
+    protected_lower: &[String],
+) -> bool {
+    let p_str = path.to_string_lossy().to_string();
+    let p_norm = normalize_path_lower(&p_str);
+    if excluded_set.contains(&p_norm) || path_matches_protected(&p_str, protected_lower) {
+        return true;
+    }
+    if max_depth == 0 {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let ep = entry.path();
+        if is_reparse_or_symlink(&ep) {
+            continue;
+        }
+        let ep_str = ep.to_string_lossy().to_string();
+        let ep_norm = normalize_path_lower(&ep_str);
+        if excluded_set.contains(&ep_norm) || path_matches_protected(&ep_str, protected_lower) {
+            return true;
+        }
+        if ep.is_dir()
+            && has_matching_descendant(&ep, max_depth - 1, excluded_set, protected_lower)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn recycle_bin_exclusion_active(
+    bin_path: &Path,
+    excluded_set: &HashSet<String>,
+    protected_lower: &[String],
+) -> bool {
+    if excluded_set.is_empty() && protected_lower.is_empty() {
+        return false;
+    }
+    let bin_norm = normalize_path_lower(&bin_path.to_string_lossy());
+    let bin_prefix = format!("{}\\", bin_norm);
+    if excluded_set
+        .iter()
+        .any(|e| e == &bin_norm || e.starts_with(&bin_prefix))
+        || protected_lower
+            .iter()
+            .any(|pr| pr == &bin_norm || pr.starts_with(&bin_prefix))
+    {
+        return true;
+    }
+    // Also detect bare-name protected_paths rules (or deeper paths) inside $Recycle.Bin
+    bin_path.exists() && has_matching_descendant(bin_path, 8, excluded_set, protected_lower)
+}
+
+fn collect_protected_recycle_pair_ids(
+    sid_dir: &Path,
+    excluded_set: &HashSet<String>,
+    protected_lower: &[String],
+) -> HashSet<String> {
+    let mut protected_ids = HashSet::new();
+    let Ok(entries) = std::fs::read_dir(sid_dir) else {
+        return protected_ids;
+    };
+    for entry in entries.flatten() {
+        let ep = entry.path();
+        let fname = entry.file_name().to_string_lossy().to_string();
+        let fname_lower = fname.to_ascii_lowercase();
+        if fname_lower == "desktop.ini" {
+            continue;
+        }
+        if has_matching_descendant(&ep, 10, excluded_set, protected_lower) {
+            if fname_lower.starts_with("$i") || fname_lower.starts_with("$r") {
+                if fname_lower.len() > 2 {
+                    protected_ids.insert(fname_lower[2..].to_string());
+                }
+            }
+            protected_ids.insert(fname_lower);
+        }
+    }
+    protected_ids
+}
+
+fn measure_recycle_entry(path: &Path, max_depth: usize) -> (u64, usize) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return (0, 0);
+    };
+    if is_reparse_or_symlink(path) {
+        return (0, 0);
+    }
+    if meta.is_file() {
+        return (meta.len(), 1);
+    }
+    if !meta.is_dir() || max_depth == 0 {
+        return (0, 0);
+    }
+    let mut sz = 0u64;
+    let mut cnt = 0usize;
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let (cs, cc) = measure_recycle_entry(&entry.path(), max_depth - 1);
+            sz += cs;
+            cnt += cc;
+        }
+    }
+    (sz, cnt)
+}
+
+pub fn scan_recycle_bin_filtered(
+    bin_path: &Path,
+    protected_lower: &[String],
+) -> (u64, usize, Vec<CategoryChildItem>) {
+    let empty_excl = HashSet::new();
+    let mut total_size = 0u64;
+    let mut total_files = 0usize;
+    let mut children = Vec::new();
+    if !bin_path.exists() {
+        return (0, 0, children);
+    }
+    let Ok(sid_entries) = std::fs::read_dir(bin_path) else {
+        return (0, 0, children);
+    };
+    for sid_entry in sid_entries.flatten() {
+        let sid_path = sid_entry.path();
+        if is_reparse_or_symlink(&sid_path) {
+            continue;
+        }
+        let sid_str = sid_path.to_string_lossy().to_string();
+        if path_matches_protected(&sid_str, protected_lower) {
+            continue;
+        }
+        let Ok(sid_meta) = std::fs::symlink_metadata(&sid_path) else {
+            continue;
+        };
+        if sid_meta.is_dir() {
+            let protected_ids =
+                collect_protected_recycle_pair_ids(&sid_path, &empty_excl, protected_lower);
+            let mut sid_sz = 0u64;
+            let mut sid_cnt = 0usize;
+            if let Ok(items) = std::fs::read_dir(&sid_path) {
+                for item in items.flatten() {
+                    let fname_lower = item.file_name().to_string_lossy().to_ascii_lowercase();
+                    if fname_lower == "desktop.ini" {
+                        continue;
+                    }
+                    let pair_id = if fname_lower.starts_with("$i") || fname_lower.starts_with("$r") {
+                        &fname_lower[2..]
+                    } else {
+                        fname_lower.as_str()
+                    };
+                    if protected_ids.contains(pair_id) || protected_ids.contains(&fname_lower) {
+                        continue;
+                    }
+                    let (esz, ecnt) = measure_recycle_entry(&item.path(), 16);
+                    sid_sz += esz;
+                    sid_cnt += ecnt;
+                }
+            }
+            if sid_sz > 0 || sid_cnt > 0 {
+                total_size += sid_sz;
+                total_files += sid_cnt;
+                children.push(CategoryChildItem {
+                    name: sid_entry.file_name().to_string_lossy().to_string(),
+                    path: sid_str,
+                    is_dir: true,
+                    size_bytes: sid_sz,
+                    file_count: sid_cnt,
+                });
+            }
+        }
+    }
+    (total_size, total_files, children)
+}
+
+pub fn purge_recycle_bin_filtered<F>(
+    bin_path: &Path,
+    excluded_set: &HashSet<String>,
+    protected_lower: &[String],
+    purge_dir_contents_filtered_fn: &F,
+) -> (u64, usize)
+where
+    F: Fn(&Path, &HashSet<String>, &[String]) -> (u64, usize),
+{
+    let mut total_freed = 0u64;
+    let mut total_removed = 0usize;
+    let Ok(sid_entries) = std::fs::read_dir(bin_path) else {
+        return (0, 0);
+    };
+    let empty_excl = HashSet::new();
+    for sid_entry in sid_entries.flatten() {
+        let sid_path = sid_entry.path();
+        if is_reparse_or_symlink(&sid_path) {
+            continue;
+        }
+        let sid_str = sid_path.to_string_lossy().to_string();
+        let sid_norm = normalize_path_lower(&sid_str);
+        if excluded_set.contains(&sid_norm) || path_matches_protected(&sid_str, protected_lower) {
+            continue;
+        }
+        let Ok(sid_meta) = std::fs::symlink_metadata(&sid_path) else {
+            continue;
+        };
+        if !sid_meta.is_dir() {
+            continue;
+        }
+        let protected_ids =
+            collect_protected_recycle_pair_ids(&sid_path, excluded_set, protected_lower);
+        let Ok(items) = std::fs::read_dir(&sid_path) else {
+            continue;
+        };
+        for item in items.flatten() {
+            let ip = item.path();
+            let fname_lower = item.file_name().to_string_lossy().to_ascii_lowercase();
+            // Always preserve Windows Recycle Bin desktop.ini so Shell integrity remains intact
+            if fname_lower == "desktop.ini" {
+                continue;
+            }
+            let pair_id = if fname_lower.starts_with("$i") || fname_lower.starts_with("$r") {
+                &fname_lower[2..]
+            } else {
+                fname_lower.as_str()
+            };
+            if protected_ids.contains(pair_id) || protected_ids.contains(&fname_lower) {
+                continue;
+            }
+            if is_reparse_or_symlink(&ip) {
+                remove_reparse_link(&ip);
+                continue;
+            }
+            if let Ok(im) = std::fs::symlink_metadata(&ip) {
+                if im.is_dir() {
+                    let (f, c) = purge_dir_contents_filtered_fn(&ip, &empty_excl, &[]);
+                    let _ = std::fs::remove_dir(&ip);
+                    total_freed += f;
+                    total_removed += c;
+                } else if im.is_file() {
+                    let len = im.len();
+                    if std::fs::remove_file(&ip).is_ok() {
+                        total_freed += len;
+                        total_removed += 1;
+                    }
+                }
+            }
+        }
+    }
+    (total_freed, total_removed)
+}
+
 fn is_protected_path(path_lower: &str, protected_lower: &[String]) -> bool {
     if path_lower.ends_with("\\$recycle.bin")
         || path_lower.contains("\\$recycle.bin\\")
@@ -454,22 +706,20 @@ fn scan_fixed_category(
 
         if spec.id == "recycle_bin" {
             let dl = p_str.chars().next().unwrap_or('C').to_ascii_uppercase();
-            let rb_prefix = format!("{}\\", key);
-            let has_protected_descendant = protected_lower
-                .iter()
-                .any(|pr| pr == &key || pr.starts_with(&rb_prefix));
-            let direct = collect_direct_children(p, 2, false, protected_lower);
-            if has_protected_descendant {
-                for c in &direct {
-                    total_size += c.size_bytes;
-                    total_files += c.file_count;
-                }
+            let empty_excl = HashSet::new();
+            if recycle_bin_exclusion_active(p, &empty_excl, protected_lower) {
+                let (sz, cnt, direct) = scan_recycle_bin_filtered(p, protected_lower);
+                total_size += sz;
+                total_files += cnt;
+                children.extend(direct);
             } else {
                 let (sz, cnt) = query_recycle_bin_drive(dl);
                 total_size += sz;
                 total_files += cnt;
+                if sz > 0 || cnt > 0 {
+                    children.extend(collect_direct_children(p, 2, false, protected_lower));
+                }
             }
-            children.extend(direct);
         } else if spec.thumbcache_only {
             let direct = collect_direct_children(p, 1, true, protected_lower);
             for item in direct {
@@ -1385,20 +1635,19 @@ where
             let bin_path = PathBuf::from(format!("{}:\\$Recycle.Bin", drive_letter));
             let bin_str = bin_path.to_string_lossy().to_string();
             let bin_norm = normalize_path_lower(&bin_str);
-            let bin_prefix = format!("{}\\", bin_norm);
             if path_matches_protected(&bin_str, &protected_lower)
                 || excluded_set.contains(&bin_norm)
             {
                 continue;
             }
-            let has_child_exclusions = excluded_set.iter().any(|e| e.starts_with(&bin_prefix))
-                || protected_lower
-                    .iter()
-                    .any(|pr| pr.starts_with(&bin_prefix));
-            if has_child_exclusions {
-                // Do not call SHEmptyRecycleBinW when specific Recycle Bin children are excluded/protected
-                let (f, c) =
-                    purge_dir_contents_filtered_fn(&bin_path, &excluded_set, &protected_lower);
+            if recycle_bin_exclusion_active(&bin_path, &excluded_set, &protected_lower) {
+                // Do not call SHEmptyRecycleBinW when Recycle Bin items/rules are excluded or protected
+                let (f, c) = purge_recycle_bin_filtered(
+                    &bin_path,
+                    &excluded_set,
+                    &protected_lower,
+                    &purge_dir_contents_filtered_fn,
+                );
                 total_freed += f;
                 total_removed += c;
                 if c > 0 {

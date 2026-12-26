@@ -589,8 +589,11 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
 
   const handleRowClick = (node: FileNodeDto, e: React.MouseEvent) => {
     e.stopPropagation();
-    // Ensure a previously clicked chevron <button> does not keep focus and swallow row keyboard shortcuts
-    if (document.activeElement instanceof HTMLElement && document.activeElement.tagName === 'BUTTON') {
+    // Ensure a previously clicked button or sidebar role="button" does not keep focus and swallow row shortcuts
+    if (
+      document.activeElement instanceof HTMLElement &&
+      document.activeElement.closest('button, a, [role="button"]')
+    ) {
       document.activeElement.blur();
     }
     setSelectedPathState(node.path);
@@ -603,7 +606,10 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
   ) => {
     e.preventDefault();
     e.stopPropagation();
-    if (document.activeElement instanceof HTMLElement && document.activeElement.tagName === 'BUTTON') {
+    if (
+      document.activeElement instanceof HTMLElement &&
+      document.activeElement.closest('button, a, [role="button"]')
+    ) {
       document.activeElement.blur();
     }
     setSelectedPathState(node.path);
@@ -1164,7 +1170,7 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
               type="button"
               className="view-toggle-pill rescan-toolbar-btn"
               onClick={onStartScan}
-              disabled={isScanning}
+              disabled={isScanning || isAnyScanBusy}
               title={`Rescan ${selectedPath}`}
             >
               <RefreshCw size={13} className={`view-icon ${isScanning ? 'spin-icon' : ''}`} />

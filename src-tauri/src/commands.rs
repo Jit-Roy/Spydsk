@@ -1080,7 +1080,7 @@ fn fast_win32_scan_dir(dir_path: &str, max_depth: usize, current_depth: usize) -
                         subdirs.push(sub_path);
                     }
                 }
-            } else {
+            } else if !is_reparse {
                 let size = ((find_data.nFileSizeHigh as u64) << 32) | (find_data.nFileSizeLow as u64);
                 total_size += size;
                 total_files += 1;
@@ -1381,13 +1381,18 @@ fn quick_clean_scan_blocking(
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_else(|| format!("{}:\\$Recycle.Bin", drive_letter));
                 let is_prot = crate::deep_clean::path_matches_protected(&rb_path, protected_lower);
-                let rb_norm = crate::deep_clean::normalize_path_lower(&rb_path);
-                let rb_prefix = format!("{}\\", rb_norm);
-                let has_child_prot = protected_lower
-                    .iter()
-                    .any(|pr| pr.starts_with(&rb_prefix));
-                let (sz, cnt) = if is_prot || has_child_prot {
+                let empty_excl = std::collections::HashSet::new();
+                let rb_buf = std::path::PathBuf::from(&rb_path);
+                let (sz, cnt) = if is_prot {
                     (0, 0)
+                } else if crate::deep_clean::recycle_bin_exclusion_active(
+                    &rb_buf,
+                    &empty_excl,
+                    protected_lower,
+                ) {
+                    let (f_sz, f_cnt, _) =
+                        crate::deep_clean::scan_recycle_bin_filtered(&rb_buf, protected_lower);
+                    (f_sz, f_cnt)
                 } else {
                     crate::deep_clean::query_recycle_bin_drive(drive_letter)
                 };
@@ -1545,19 +1550,20 @@ pub async fn quick_clean_purge(
                 "recycle_bin" => {
                     let root = format!("{}:\\$Recycle.Bin", drive_letter);
                     let root_norm = crate::deep_clean::normalize_path_lower(&root);
-                    let root_prefix = format!("{}\\", root_norm);
+                    let root_path = std::path::PathBuf::from(&root);
                     if !crate::deep_clean::path_matches_protected(&root, &prot_lower)
                         && !excl_set.contains(&root_norm)
                     {
-                        let has_child_exclusions = excl_set
-                            .iter()
-                            .any(|e| e.starts_with(&root_prefix))
-                            || prot_lower.iter().any(|pr| pr.starts_with(&root_prefix));
-                        if has_child_exclusions {
-                            let (f, c) = purge_dir_contents_filtered(
-                                std::path::Path::new(&root),
+                        if crate::deep_clean::recycle_bin_exclusion_active(
+                            &root_path,
+                            &excl_set,
+                            &prot_lower,
+                        ) {
+                            let (f, c) = crate::deep_clean::purge_recycle_bin_filtered(
+                                &root_path,
                                 &excl_set,
                                 &prot_lower,
+                                &purge_dir_contents_filtered,
                             );
                             if c > 0 {
                                 purged_roots.push(root);
@@ -2085,7 +2091,7 @@ fn collect_candidate_files(
                         }
                     }
                 }
-            } else {
+            } else if !is_reparse {
                 let size = ((find_data.nFileSizeHigh as u64) << 32) | (find_data.nFileSizeLow as u64);
                 if size >= 10 * 1024 {
                     if let Ok(name) = String::from_utf16(&find_data.cFileName[..name_len]) {
@@ -2382,7 +2388,9 @@ fn get_dir_size_and_count_shallow(path: &std::path::Path, max_depth: usize) -> (
 pub fn list_category_children(
     path: String,
     paths: Option<Vec<String>>,
+    protected_paths: Option<Vec<String>>,
 ) -> Result<Vec<crate::models::CategoryChildItem>, String> {
+    let prot_lower = crate::deep_clean::normalize_protected_rules(protected_paths);
     let roots: Vec<String> = match paths {
         Some(list) if !list.is_empty() => list,
         _ => vec![path],
@@ -2391,6 +2399,9 @@ pub fn list_category_children(
     let mut seen_paths = std::collections::HashSet::new();
 
     for root_str in roots {
+        if crate::deep_clean::path_matches_protected(&root_str, &prot_lower) {
+            continue;
+        }
         let p = std::path::Path::new(&root_str);
         if !p.exists() || is_reparse_or_symlink(p) {
             continue;
@@ -2402,6 +2413,9 @@ pub fn list_category_children(
                     continue;
                 }
                 let entry_str = entry_path.to_string_lossy().to_string();
+                if crate::deep_clean::path_matches_protected(&entry_str, &prot_lower) {
+                    continue;
+                }
                 let entry_key = crate::deep_clean::normalize_path_lower(&entry_str);
                 if !seen_paths.insert(entry_key) {
                     continue;
@@ -2413,7 +2427,7 @@ pub fn list_category_children(
                 if let Ok(meta) = std::fs::symlink_metadata(&entry_path) {
                     is_dir = meta.is_dir();
                     if is_dir {
-                        let (s, c) = get_dir_size_and_count_shallow(&entry_path, 2);
+                        let (s, c, _) = measure_dir_for_space_saver(&entry_path, 2, &prot_lower);
                         size = s;
                         count = c;
                     } else {

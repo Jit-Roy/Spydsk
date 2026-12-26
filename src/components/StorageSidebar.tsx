@@ -83,6 +83,7 @@ export const StorageSidebar: React.FC<StorageSidebarProps> = ({
               role="button"
               tabIndex={0}
               className={`sidebar-item-row ${isActive ? 'active' : ''}`}
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() => onSelectMode(mode.key)}
               onKeyDown={(e) => handleKeyboardActivate(e, () => onSelectMode(mode.key))}
               title={mode.label}
@@ -118,6 +119,7 @@ export const StorageSidebar: React.FC<StorageSidebarProps> = ({
                 role="button"
                 tabIndex={0}
                 className={`sidebar-item-row ${isSelected ? 'active' : ''}`}
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={() => onSelectDrive(d.mount_point)}
                 onKeyDown={(e) => handleKeyboardActivate(e, () => onSelectDrive(d.mount_point))}
                 title={`${d.mount_point} (${formatBytes(d.free_bytes)} free of ${formatBytes(d.total_bytes)})`}
@@ -139,6 +141,7 @@ export const StorageSidebar: React.FC<StorageSidebarProps> = ({
           tabIndex={0}
           className={`sidebar-item-row ${activeMode === 'settings' ? 'active' : ''}`}
           title="Settings"
+          onMouseDown={(e) => e.preventDefault()}
           onClick={() => onSelectMode('settings')}
           onKeyDown={(e) => handleKeyboardActivate(e, () => onSelectMode('settings'))}
         >

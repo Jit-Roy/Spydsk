@@ -161,6 +161,7 @@ export const App: React.FC = () => {
   selectedPathRef.current = selectedPath;
   const committedDriveKeyRef = useRef<string>('c:\\');
   const driveSwitchSeqRef = useRef<number>(0);
+  const modeScanSeqRef = useRef<{ [mode: string]: number }>({});
 
   const createEmptyDriveSnapshot = (): DriveUiSnapshot => ({
     summary: null,
@@ -253,7 +254,9 @@ export const App: React.FC = () => {
   const keyBelongsToMode = (key: string, mode: AppMode): boolean => {
     if (mode === 'deep_clean') return key.startsWith('deep_');
     if (mode === 'space_saver') return key.startsWith('space_');
-    if (mode === 'dev_clean') return key.includes(':') || key.includes('\\');
+    if (mode === 'dev_clean') {
+      return !key.startsWith('space_') && !key.startsWith('deep_') && (key.includes(':') || key.includes('\\'));
+    }
     if (mode === 'quick_clean') {
       return !key.startsWith('deep_') && !key.startsWith('space_') && !key.includes(':') && !key.includes('\\');
     }
@@ -307,6 +310,7 @@ export const App: React.FC = () => {
     try {
       const result: BrowserCacheScanResult = await invoke('browser_cache_scan', {
         retentionDays,
+        protectedPaths: settings.protectedPaths,
       });
       if (seq !== browserScanSeqRef.current) return false;
       setBrowserRetentionDays(result.retention_days);
@@ -327,7 +331,7 @@ export const App: React.FC = () => {
         setScanningScope(null);
       }
     }
-  }, []);
+  }, [settings.protectedPaths]);
 
   // Mode-Aware Scanning Trigger
   const handleStartScan = useCallback(async (target?: string | React.MouseEvent) => {
@@ -336,6 +340,7 @@ export const App: React.FC = () => {
     const scanPath = typeof target === 'string' ? target : selectedPath;
     const scanKey = normalizeDriveKey(scanPath);
 
+    modeScanSeqRef.current[activeMode] = (modeScanSeqRef.current[activeMode] || 0) + 1;
     // Reset only the active mode's granular child expansion and selections
     clearChildStateForMode(activeMode);
 
@@ -403,6 +408,7 @@ export const App: React.FC = () => {
           () => {
             setQuickCleanResult(result);
             setSelectedCleanCategories({});
+            clearChildStateForMode('quick_clean');
           }
         );
       } catch (err) {
@@ -437,6 +443,7 @@ export const App: React.FC = () => {
           () => {
             setDeepCleanResult(result);
             setSelectedDeepCleanCategories({});
+            clearChildStateForMode('deep_clean');
           }
         );
       } catch (err) {
@@ -471,6 +478,7 @@ export const App: React.FC = () => {
           () => {
             setDevCleanResult(result);
             setSelectedDevItems({});
+            clearChildStateForMode('dev_clean');
           }
         );
       } catch (err) {
@@ -528,6 +536,7 @@ export const App: React.FC = () => {
           () => {
             setSpaceSaverResult(result);
             setSelectedSpaceSaverItems({});
+            clearChildStateForMode('space_saver');
           }
         );
       } catch (err) {
@@ -712,6 +721,7 @@ export const App: React.FC = () => {
 
   // Expand/collapse category to view child files/subfolders
   const toggleExpandCategory = async (
+    mode: AppMode,
     key: string,
     path: string,
     deepCategoryId?: string,
@@ -719,6 +729,7 @@ export const App: React.FC = () => {
   ) => {
     const originDrive = selectedPath;
     const originKey = normalizeDriveKey(originDrive);
+    const scanSeqAtStart = modeScanSeqRef.current[mode] || 0;
     const nextState = !expandedCategories[key];
     setExpandedCategories((prev) => ({ ...prev, [key]: nextState }));
     if (nextState && !categoryChildren[key] && (path || (paths && paths.length > 0) || deepCategoryId)) {
@@ -736,14 +747,21 @@ export const App: React.FC = () => {
             : await invoke('list_category_children', {
                 path,
                 paths: paths && paths.length > 0 ? paths : undefined,
+                protectedPaths: settings.protectedPaths,
               });
-        if (normalizeDriveKey(selectedPathRef.current) !== originKey) {
+        if (
+          normalizeDriveKey(selectedPathRef.current) !== originKey ||
+          (modeScanSeqRef.current[mode] || 0) !== scanSeqAtStart
+        ) {
           return;
         }
         setCategoryChildren((prev) => ({ ...prev, [key]: children }));
       } catch (err) {
         console.error('Failed to list children for', path, err);
-        if (normalizeDriveKey(selectedPathRef.current) === originKey) {
+        if (
+          normalizeDriveKey(selectedPathRef.current) === originKey &&
+          (modeScanSeqRef.current[mode] || 0) === scanSeqAtStart
+        ) {
           setCategoryChildren((prev) => ({ ...prev, [key]: [] }));
         }
       } finally {
@@ -810,15 +828,22 @@ export const App: React.FC = () => {
       const excludedPathsForPurge: string[] = [];
       const specificPathsToPurge: string[] = [];
 
+      const isQuickCleanCategoryProtected = (cat: { id: string; path: string; paths?: string[] }): boolean => {
+        if (cat.paths && cat.paths.length > 0) {
+          return cat.paths.every((p) => isPathProtected(p));
+        }
+        return cat.id !== 'browser_cache' && !!cat.path && isPathProtected(cat.path);
+      };
+
       quickCleanResult.categories.forEach((cat) => {
-        if (isPathProtected(cat.path)) return;
+        if (isQuickCleanCategoryProtected(cat)) return;
         const isParentSelected = !!selectedCleanCategories[cat.id];
         const children = categoryChildren[cat.id] || [];
 
         if (isParentSelected) {
           fullCategoryIds.push(cat.id);
           children
-            .filter((c) => excludedChildPaths[childSelKey('quick_clean', c.path)])
+            .filter((c) => excludedChildPaths[childSelKey('quick_clean', c.path)] || isPathProtected(c.path))
             .forEach((c) => excludedPathsForPurge.push(c.path));
         } else {
           children
@@ -903,13 +928,18 @@ export const App: React.FC = () => {
       const specificPathsToPurge: string[] = [];
 
       deepCleanResult.categories.forEach((cat) => {
+        const isCatProtected =
+          cat.paths && cat.paths.length > 0
+            ? cat.paths.every((p) => isPathProtected(p))
+            : !!cat.path && !cat.path.includes('(+') && isPathProtected(cat.path);
+        if (isCatProtected) return;
         const isParentSelected = !!selectedDeepCleanCategories[cat.id];
         const children = categoryChildren[`deep_${cat.id}`] || [];
 
         if (isParentSelected) {
           fullCategoryIds.push(cat.id);
           children
-            .filter((c) => excludedChildPaths[childSelKey('deep_clean', c.path)])
+            .filter((c) => excludedChildPaths[childSelKey('deep_clean', c.path)] || isPathProtected(c.path))
             .forEach((c) => excludedPathsForPurge.push(c.path));
         } else {
           children
@@ -1003,7 +1033,7 @@ export const App: React.FC = () => {
         if (isParentSelected) {
           fullPaths.push(item.path);
           children
-            .filter((c) => excludedChildPaths[childSelKey('dev_clean', c.path)])
+            .filter((c) => excludedChildPaths[childSelKey('dev_clean', c.path)] || isPathProtected(c.path))
             .forEach((c) => excludedPathsForPurge.push(c.path));
         } else {
           children
@@ -1253,10 +1283,14 @@ export const App: React.FC = () => {
   // Compute total selected size for Quick Clean (including granular child selection)
   const totalSelectedCleanSize = quickCleanResult
     ? quickCleanResult.categories.reduce((sum, cat) => {
-        if (isPathProtected(cat.path)) return sum;
+        const catProtected =
+          cat.paths && cat.paths.length > 0
+            ? cat.paths.every((p) => isPathProtected(p))
+            : cat.id !== 'browser_cache' && !!cat.path && isPathProtected(cat.path);
+        if (catProtected) return sum;
         if (selectedCleanCategories[cat.id]) {
           const excludedBytes = (categoryChildren[cat.id] || [])
-            .filter((c) => excludedChildPaths[childSelKey('quick_clean', c.path)])
+            .filter((c) => excludedChildPaths[childSelKey('quick_clean', c.path)] || isPathProtected(c.path))
             .reduce((cSum, c) => cSum + c.size_bytes, 0);
           return sum + Math.max(0, cat.size_bytes - excludedBytes);
         } else {
@@ -1271,10 +1305,15 @@ export const App: React.FC = () => {
   // Compute total selected size for Deep Clean
   const totalSelectedDeepCleanSize = deepCleanResult
     ? deepCleanResult.categories.reduce((sum, cat) => {
+        const catProtected =
+          cat.paths && cat.paths.length > 0
+            ? cat.paths.every((p) => isPathProtected(p))
+            : !!cat.path && !cat.path.includes('(+') && isPathProtected(cat.path);
+        if (catProtected) return sum;
         const children = categoryChildren[`deep_${cat.id}`] || [];
         if (selectedDeepCleanCategories[cat.id]) {
           const excludedBytes = children
-            .filter((c) => excludedChildPaths[childSelKey('deep_clean', c.path)])
+            .filter((c) => excludedChildPaths[childSelKey('deep_clean', c.path)] || isPathProtected(c.path))
             .reduce((cSum, c) => cSum + c.size_bytes, 0);
           return sum + Math.max(0, cat.size_bytes - excludedBytes);
         } else {
@@ -1292,7 +1331,7 @@ export const App: React.FC = () => {
         if (isPathProtected(item.path)) return sum;
         if (selectedDevItems[item.path]) {
           const excludedBytes = (categoryChildren[item.id] || [])
-            .filter((c) => excludedChildPaths[childSelKey('dev_clean', c.path)])
+            .filter((c) => excludedChildPaths[childSelKey('dev_clean', c.path)] || isPathProtected(c.path))
             .reduce((cSum, c) => cSum + c.size_bytes, 0);
           return sum + Math.max(0, item.size_bytes - excludedBytes);
         } else {
@@ -1439,6 +1478,7 @@ export const App: React.FC = () => {
         paths,
         retentionDays: browserRetentionDays,
         removeOriginDirs: false,
+        protectedPaths: settings.protectedPaths,
       });
       const freedTxt = formatBytes(res.freed_bytes);
       const lockedTxt =
@@ -1466,6 +1506,7 @@ export const App: React.FC = () => {
         paths,
         retentionDays: 0,
         removeOriginDirs: true,
+        protectedPaths: settings.protectedPaths,
       });
       const freedTxt = formatBytes(res.freed_bytes);
       const lockedTxt =
@@ -1490,6 +1531,7 @@ export const App: React.FC = () => {
     try {
       const [, , msg]: [number, number, string] = await invoke('browser_cache_compress', {
         paths,
+        protectedPaths: settings.protectedPaths,
       });
       setBrowserPurgeMsg(msg);
       await runBrowserCacheScan(browserRetentionDays);
@@ -1539,6 +1581,23 @@ export const App: React.FC = () => {
       <span>Rescan</span>
     </button>
   );
+
+  const renderStatusBanner = (msg: string | null) => {
+    if (!msg) return null;
+    const isWarning =
+      /^(failed|scan failed|clean failed|deep clean failed|dev purge failed|duplicate cleanup failed|no files were|no items could)/i.test(
+        msg.trim()
+      ) || /skipped \d+ locked|locked\/kept|could not be moved to recycle bin/i.test(msg);
+    return (
+      <div
+        className="clean-success-banner"
+        style={isWarning ? { borderColor: '#f59e0b', color: '#fde68a' } : undefined}
+      >
+        {isWarning ? <AlertTriangle size={16} /> : <CheckCircle2 size={16} />}
+        <span>{msg}</span>
+      </div>
+    );
+  };
 
   const renderToolView = () => {
     switch (activeMode) {
@@ -1620,22 +1679,24 @@ export const App: React.FC = () => {
                   </div>
                 </div>
 
-                {purgeSuccessMsg && (
-                  <div className="clean-success-banner">
-                    <CheckCircle2 size={16} />
-                    <span>{purgeSuccessMsg}</span>
-                  </div>
-                )}
+                {renderStatusBanner(purgeSuccessMsg)}
 
                 <div className="clean-items-scroll">
                   {quickCleanResult.categories.map((cat) => {
-                    const catProtected = isPathProtected(cat.path);
+                    const catProtected =
+                      cat.paths && cat.paths.length > 0
+                        ? cat.paths.every((p) => isPathProtected(p))
+                        : cat.id !== 'browser_cache' && !!cat.path && isPathProtected(cat.path);
                     const isParentSelected = !catProtected && !!selectedCleanCategories[cat.id];
                     const children = categoryChildren[cat.id] || [];
                     const hasSpecificChildren =
                       children.length > 0 &&
                       !isParentSelected &&
-                      children.some((c) => selectedChildPaths[childSelKey('quick_clean', c.path)]);
+                      children.some(
+                        (c) =>
+                          !isPathProtected(c.path) &&
+                          selectedChildPaths[childSelKey('quick_clean', c.path)]
+                      );
 
                     return (
                       <FolderCard
@@ -1666,12 +1727,13 @@ export const App: React.FC = () => {
                             cat.size_bytes
                           );
                         }}
-                        onToggleExpand={() => toggleExpandCategory(cat.id, cat.path, undefined, cat.paths)}
+                        onToggleExpand={() => toggleExpandCategory('quick_clean', cat.id, cat.path, undefined, cat.paths)}
                         childrenItems={children}
                         isChildSelected={(child) =>
-                          isParentSelected
+                          !isPathProtected(child.path) &&
+                          (isParentSelected
                             ? !excludedChildPaths[childSelKey('quick_clean', child.path)]
-                            : !!selectedChildPaths[childSelKey('quick_clean', child.path)]
+                            : !!selectedChildPaths[childSelKey('quick_clean', child.path)])
                         }
                         onToggleChild={(child) => toggleChildSelection('quick_clean', isParentSelected, child)}
                       />
@@ -1706,6 +1768,7 @@ export const App: React.FC = () => {
             onPurgeSelectedOrigins={handlePurgeSelectedBrowserOrigins}
             onCompressPaths={handleCompressBrowserPaths}
             onCloseBrowser={handleCloseBrowserGracefully}
+            protectedPaths={settings.protectedPaths}
           />
         );
 
@@ -1787,12 +1850,7 @@ export const App: React.FC = () => {
                   </div>
                 </div>
 
-                {devPurgeSuccessMsg && (
-                  <div className="clean-success-banner">
-                    <CheckCircle2 size={16} />
-                    <span>{devPurgeSuccessMsg}</span>
-                  </div>
-                )}
+                {renderStatusBanner(devPurgeSuccessMsg)}
 
                 <div className="clean-items-scroll">
                   {devCleanResult.items.length === 0 ? (
@@ -1808,7 +1866,11 @@ export const App: React.FC = () => {
                       const hasSpecificChildren =
                         children.length > 0 &&
                         !isParentSelected &&
-                        children.some((c) => selectedChildPaths[childSelKey('dev_clean', c.path)]);
+                        children.some(
+                          (c) =>
+                            !isPathProtected(c.path) &&
+                            selectedChildPaths[childSelKey('dev_clean', c.path)]
+                        );
 
                       return (
                         <FolderCard
@@ -1843,12 +1905,13 @@ export const App: React.FC = () => {
                               item.size_bytes
                             );
                           }}
-                          onToggleExpand={() => toggleExpandCategory(item.id, item.path)}
+                          onToggleExpand={() => toggleExpandCategory('dev_clean', item.id, item.path)}
                           childrenItems={children}
                           isChildSelected={(child) =>
-                            isParentSelected
+                            !isPathProtected(child.path) &&
+                            (isParentSelected
                               ? !excludedChildPaths[childSelKey('dev_clean', child.path)]
-                              : !!selectedChildPaths[childSelKey('dev_clean', child.path)]
+                              : !!selectedChildPaths[childSelKey('dev_clean', child.path)])
                           }
                           onToggleChild={(child) => toggleChildSelection('dev_clean', isParentSelected, child)}
                         />
@@ -1939,12 +2002,7 @@ export const App: React.FC = () => {
                   </div>
                 </div>
 
-                {dupPurgeSuccessMsg && (
-                  <div className="clean-success-banner">
-                    <CheckCircle2 size={16} />
-                    <span>{dupPurgeSuccessMsg}</span>
-                  </div>
-                )}
+                {renderStatusBanner(dupPurgeSuccessMsg)}
 
                 <div className="clean-items-scroll">
                   {duplicateResult.groups.length === 0 ? (
@@ -2126,22 +2184,25 @@ export const App: React.FC = () => {
                   </div>
                 </div>
 
-                {deepPurgeSuccessMsg && (
-                  <div className="clean-success-banner">
-                    <CheckCircle2 size={16} />
-                    <span>{deepPurgeSuccessMsg}</span>
-                  </div>
-                )}
+                {renderStatusBanner(deepPurgeSuccessMsg)}
 
                 <div className="clean-items-scroll">
                   {deepCleanResult.categories.map((cat) => {
                     const deepKey = `deep_${cat.id}`;
-                    const isParentSelected = !!selectedDeepCleanCategories[cat.id];
+                    const catProtected =
+                      cat.paths && cat.paths.length > 0
+                        ? cat.paths.every((p) => isPathProtected(p))
+                        : !!cat.path && !cat.path.includes('(+') && isPathProtected(cat.path);
+                    const isParentSelected = !catProtected && !!selectedDeepCleanCategories[cat.id];
                     const children = categoryChildren[deepKey] || [];
                     const hasSpecificChildren =
                       children.length > 0 &&
                       !isParentSelected &&
-                      children.some((c) => selectedChildPaths[childSelKey('deep_clean', c.path)]);
+                      children.some(
+                        (c) =>
+                          !isPathProtected(c.path) &&
+                          selectedChildPaths[childSelKey('deep_clean', c.path)]
+                      );
 
                     return (
                       <FolderCard
@@ -2152,23 +2213,27 @@ export const App: React.FC = () => {
                         path={cat.path}
                         tooltip={cat.path || cat.description}
                         badges={
-                          !cat.is_safe ? (
-                            <span className="clean-caution-tag">
-                              <AlertTriangle size={11} />
-                              <span>Caution</span>
-                            </span>
-                          ) : undefined
+                          <>
+                            {!cat.is_safe && (
+                              <span className="clean-caution-tag">
+                                <AlertTriangle size={11} />
+                                <span>Caution</span>
+                              </span>
+                            )}
+                            {catProtected && <span className="clean-ratio-badge">Protected</span>}
+                          </>
                         }
                         sizeText={formatBytes(cat.size_bytes)}
                         subText={cat.file_count > 0 ? `${cat.file_count.toLocaleString()} files` : 'Clean'}
                         isSelected={isParentSelected || hasSpecificChildren}
-                        isEmpty={cat.size_bytes === 0}
+                        isEmpty={cat.size_bytes === 0 || catProtected}
                         canExpand={cat.size_bytes > 0}
                         reserveChevronSpace={true}
                         isExpanded={!!expandedCategories[deepKey]}
                         isLoadingChildren={!!loadingChildren[deepKey]}
                         emptyChildrenText="Folder is clean or items locked by Windows System"
-                        onSelect={() =>
+                        onSelect={() => {
+                          if (catProtected) return;
                           toggleCategoryWithChildren(
                             'deep_clean',
                             selectedDeepCleanCategories,
@@ -2176,14 +2241,15 @@ export const App: React.FC = () => {
                             cat.id,
                             deepKey,
                             cat.size_bytes
-                          )
-                        }
-                        onToggleExpand={() => toggleExpandCategory(deepKey, cat.path, cat.id)}
+                          );
+                        }}
+                        onToggleExpand={() => toggleExpandCategory('deep_clean', deepKey, cat.path, cat.id)}
                         childrenItems={children}
                         isChildSelected={(child) =>
-                          isParentSelected
+                          !isPathProtected(child.path) &&
+                          (isParentSelected
                             ? !excludedChildPaths[childSelKey('deep_clean', child.path)]
-                            : !!selectedChildPaths[childSelKey('deep_clean', child.path)]
+                            : !!selectedChildPaths[childSelKey('deep_clean', child.path)])
                         }
                         onToggleChild={(child) => toggleChildSelection('deep_clean', isParentSelected, child)}
                       />
@@ -2306,12 +2372,7 @@ export const App: React.FC = () => {
                   </div>
                 </div>
 
-                {compressSuccessMsg && (
-                  <div className="clean-success-banner">
-                    <CheckCircle2 size={16} />
-                    <span>{compressSuccessMsg}</span>
-                  </div>
-                )}
+                {renderStatusBanner(compressSuccessMsg)}
 
                 <div className="clean-items-scroll">
                   {spaceSaverResult.items.map((item) => {
@@ -2345,7 +2406,7 @@ export const App: React.FC = () => {
                         isLoadingChildren={!!loadingChildren[`space_${item.id}`]}
                         emptyChildrenText="No subfolders found"
                         onSelect={() => toggleSpaceSaverItem(item.id, item.path)}
-                        onToggleExpand={() => toggleExpandCategory(`space_${item.id}`, item.path)}
+                        onToggleExpand={() => toggleExpandCategory('space_saver', `space_${item.id}`, item.path)}
                         childrenItems={categoryChildren[`space_${item.id}`] || []}
                         isChildSelected={() => !itemProtected && !!selectedSpaceSaverItems[item.id]}
                       />
