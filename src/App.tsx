@@ -50,6 +50,10 @@ export const App: React.FC = () => {
   const [drives, setDrives] = useState<DriveInfo[]>([]);
   const [selectedPath, setSelectedPath] = useState<string>('C:\\');
   const [isScanning, setIsScanning] = useState<boolean>(false);
+  const [scanningScope, setScanningScope] = useState<{
+    mode: AppMode;
+    driveKey: string;
+  } | null>(null);
   const [progress, setProgress] = useState<ScanProgress | null>(null);
   const [summary, setSummary] = useState<ScanSummary | null>(null);
   const [selectedCategory, setSelectedCategory] = useState<CategoryFilterType>('All');
@@ -141,6 +145,46 @@ export const App: React.FC = () => {
   const selectedPathRef = useRef<string>(selectedPath);
   selectedPathRef.current = selectedPath;
 
+  const createEmptyDriveSnapshot = (): DriveUiSnapshot => ({
+    summary: null,
+    selectedCategory: 'All',
+    quickCleanResult: null,
+    selectedCleanCategories: {},
+    purgeSuccessMsg: null,
+    deepCleanResult: null,
+    selectedDeepCleanCategories: {},
+    deepPurgeSuccessMsg: null,
+    devCleanResult: null,
+    selectedDevItems: {},
+    devPurgeSuccessMsg: null,
+    duplicateResult: null,
+    selectedDuplicateFiles: {},
+    dupPurgeSuccessMsg: null,
+    collapsedDupGroups: {},
+    spaceSaverResult: null,
+    selectedSpaceSaverItems: {},
+    compressSuccessMsg: null,
+    expandedCategories: {},
+    categoryChildren: {},
+    selectedChildPaths: {},
+    excludedChildPaths: {},
+  });
+
+  const commitDrivePatch = (
+    driveKey: string,
+    patch: Partial<DriveUiSnapshot>,
+    applyActive: () => void
+  ) => {
+    const existing = driveCacheRef.current[driveKey] || createEmptyDriveSnapshot();
+    driveCacheRef.current[driveKey] = {
+      ...existing,
+      ...patch,
+    };
+    if (normalizeDriveKey(selectedPathRef.current) === driveKey) {
+      applyActive();
+    }
+  };
+
   // User Settings state with localStorage persistence
   const [settings, setSettings] = useState<AppSettings>(() => {
     try {
@@ -196,6 +240,10 @@ export const App: React.FC = () => {
 
   const runBrowserCacheScan = useCallback(async (retentionDays: number) => {
     setIsScanning(true);
+    setScanningScope({
+      mode: 'browser_cache',
+      driveKey: normalizeDriveKey(selectedPathRef.current),
+    });
     try {
       const result: BrowserCacheScanResult = await invoke('browser_cache_scan', {
         retentionDays,
@@ -207,12 +255,16 @@ export const App: React.FC = () => {
       console.error('Browser cache scan error:', err);
     } finally {
       setIsScanning(false);
+      setScanningScope(null);
     }
   }, []);
 
   // Mode-Aware Scanning Trigger
   const handleStartScan = useCallback(async (target?: string | React.MouseEvent) => {
     if (isScanning) return;
+
+    const scanPath = typeof target === 'string' ? target : selectedPath;
+    const scanKey = normalizeDriveKey(scanPath);
 
     // Reset granular child expansion and selections on new scan
     setExpandedCategories({});
@@ -221,10 +273,9 @@ export const App: React.FC = () => {
     setSelectedChildPaths({});
     setExcludedChildPaths({});
 
-    const scanPath = typeof target === 'string' ? target : selectedPath;
-
     if (activeMode === 'explorer') {
       setIsScanning(true);
+      setScanningScope({ mode: 'explorer', driveKey: scanKey });
       setProgress(null);
       setSummary(null);
       setSelectedCategory('All');
@@ -238,86 +289,121 @@ export const App: React.FC = () => {
             protected_paths: settings.protectedPaths,
           },
         });
-        const scanKey = normalizeDriveKey(scanPath);
-        if (driveCacheRef.current[scanKey]) {
-          driveCacheRef.current[scanKey] = {
-            ...driveCacheRef.current[scanKey],
-            summary: result,
-          };
-        }
-        if (normalizeDriveKey(selectedPathRef.current) === scanKey) {
+        commitDrivePatch(scanKey, { summary: result, selectedCategory: 'All' }, () => {
           setSummary(result);
-        }
+          setSelectedCategory('All');
+        });
       } catch (err) {
         console.error('Scan error:', err);
       } finally {
         setIsScanning(false);
+        setScanningScope(null);
       }
     } else if (activeMode === 'quick_clean') {
       setIsScanning(true);
+      setScanningScope({ mode: 'quick_clean', driveKey: scanKey });
       setPurgeSuccessMsg(null);
       try {
         const result: QuickCleanResult = await invoke('quick_clean_scan', { drive: scanPath });
-        setQuickCleanResult(result);
-        setSelectedCleanCategories({});
+        commitDrivePatch(
+          scanKey,
+          { quickCleanResult: result, selectedCleanCategories: {} },
+          () => {
+            setQuickCleanResult(result);
+            setSelectedCleanCategories({});
+          }
+        );
       } catch (err) {
         console.error('Quick clean scan error:', err);
       } finally {
         setIsScanning(false);
+        setScanningScope(null);
       }
     } else if (activeMode === 'browser_cache') {
       setBrowserPurgeMsg(null);
       await runBrowserCacheScan(browserRetentionDays);
     } else if (activeMode === 'deep_clean') {
       setIsScanning(true);
+      setScanningScope({ mode: 'deep_clean', driveKey: scanKey });
       setDeepPurgeSuccessMsg(null);
       try {
         const result: QuickCleanResult = await invoke('deep_clean_scan', {
           drive: scanPath,
           protectedPaths: settings.protectedPaths,
         });
-        setDeepCleanResult(result);
-        setSelectedDeepCleanCategories({});
+        commitDrivePatch(
+          scanKey,
+          { deepCleanResult: result, selectedDeepCleanCategories: {} },
+          () => {
+            setDeepCleanResult(result);
+            setSelectedDeepCleanCategories({});
+          }
+        );
       } catch (err) {
         console.error('Deep clean scan error:', err);
       } finally {
         setIsScanning(false);
+        setScanningScope(null);
       }
     } else if (activeMode === 'dev_clean') {
       setIsScanning(true);
+      setScanningScope({ mode: 'dev_clean', driveKey: scanKey });
       setDevPurgeSuccessMsg(null);
       try {
         const result: DevCleanResult = await invoke('dev_clean_scan', { drive: scanPath });
-        setDevCleanResult(result);
-        setSelectedDevItems({});
+        commitDrivePatch(
+          scanKey,
+          { devCleanResult: result, selectedDevItems: {} },
+          () => {
+            setDevCleanResult(result);
+            setSelectedDevItems({});
+          }
+        );
       } catch (err) {
         console.error('Dev clean scan error:', err);
       } finally {
         setIsScanning(false);
+        setScanningScope(null);
       }
     } else if (activeMode === 'duplicates') {
       setIsScanning(true);
+      setScanningScope({ mode: 'duplicates', driveKey: scanKey });
       setDupPurgeSuccessMsg(null);
       try {
         const result: DuplicateFinderResult = await invoke('duplicate_scan', { drive: scanPath });
-        setDuplicateResult(result);
-        setSelectedDuplicateFiles({});
+        commitDrivePatch(
+          scanKey,
+          { duplicateResult: result, selectedDuplicateFiles: {} },
+          () => {
+            setDuplicateResult(result);
+            setSelectedDuplicateFiles({});
+          }
+        );
       } catch (err) {
         console.error('Duplicate scan error:', err);
       } finally {
         setIsScanning(false);
+        setScanningScope(null);
       }
     } else if (activeMode === 'space_saver') {
       setIsScanning(true);
+      setScanningScope({ mode: 'space_saver', driveKey: scanKey });
       setCompressSuccessMsg(null);
       try {
         const result: SpaceSaverResult = await invoke('space_saver_scan', { drive: scanPath });
-        setSpaceSaverResult(result);
-        setSelectedSpaceSaverItems({});
+        commitDrivePatch(
+          scanKey,
+          { spaceSaverResult: result, selectedSpaceSaverItems: {} },
+          () => {
+            setSpaceSaverResult(result);
+            setSelectedSpaceSaverItems({});
+          }
+        );
       } catch (err) {
         console.error('Space saver scan error:', err);
       } finally {
         setIsScanning(false);
+        setScanningScope(null);
       }
     }
   }, [isScanning, selectedPath, activeMode, settings.skipJunctions, settings.minFileSizeKb, settings.protectedPaths, browserRetentionDays, runBrowserCacheScan]);
@@ -1070,6 +1156,13 @@ export const App: React.FC = () => {
     }
   };
 
+  const isCurrentViewScanning =
+    isScanning &&
+    (!scanningScope ||
+      (scanningScope.mode === activeMode &&
+        (scanningScope.mode === 'browser_cache' ||
+          scanningScope.driveKey === normalizeDriveKey(selectedPath))));
+
   const renderToolRescanButton = (busy: boolean) => (
     <button
       type="button"
@@ -1078,7 +1171,7 @@ export const App: React.FC = () => {
       onClick={handleStartScan}
       title={`Rescan ${selectedPath}`}
     >
-      <RefreshCw size={13} className={`view-icon ${isScanning ? 'spin-icon' : ''}`} />
+      <RefreshCw size={13} className={`view-icon ${isCurrentViewScanning ? 'spin-icon' : ''}`} />
       <span>Rescan</span>
     </button>
   );
@@ -1088,7 +1181,7 @@ export const App: React.FC = () => {
       case 'quick_clean':
         return (
           <div className="tool-view-container">
-            {isScanning && quickCleanResult === null ? (
+            {isCurrentViewScanning && quickCleanResult === null ? (
               <div className="tool-view-content">
                 <div className="tool-hero-box">
                   <div className="tool-hero-icon">
@@ -1242,7 +1335,7 @@ export const App: React.FC = () => {
       case 'dev_clean':
         return (
           <div className="tool-view-container">
-            {isScanning && devCleanResult === null ? (
+            {isCurrentViewScanning && devCleanResult === null ? (
               <div className="tool-view-content">
                 <div className="tool-hero-box">
                   <div className="tool-hero-icon">
@@ -1378,7 +1471,7 @@ export const App: React.FC = () => {
       case 'duplicates':
         return (
           <div className="tool-view-container">
-            {isScanning && duplicateResult === null ? (
+            {isCurrentViewScanning && duplicateResult === null ? (
               <div className="tool-view-content">
                 <div className="tool-hero-box">
                   <div className="tool-hero-icon">
@@ -1535,7 +1628,7 @@ export const App: React.FC = () => {
       case 'deep_clean':
         return (
           <div className="tool-view-container">
-            {isScanning && deepCleanResult === null ? (
+            {isCurrentViewScanning && deepCleanResult === null ? (
               <div className="tool-view-content">
                 <div className="tool-hero-box">
                   <div className="tool-hero-icon">
@@ -1674,7 +1767,7 @@ export const App: React.FC = () => {
       case 'space_saver':
         return (
           <div className="tool-view-container">
-            {isScanning && spaceSaverResult === null ? (
+            {isCurrentViewScanning && spaceSaverResult === null ? (
               <div className="tool-view-content">
                 <div className="tool-hero-box">
                   <div className="tool-hero-icon">
@@ -1843,7 +1936,7 @@ export const App: React.FC = () => {
           {activeMode === 'explorer' ? (
             <MainContentView
               rootId={summary ? summary.root_id : null}
-              isScanning={isScanning}
+              isScanning={isCurrentViewScanning}
               progress={progress}
               selectedPath={selectedPath}
               onStartScan={handleStartScan}

@@ -727,6 +727,64 @@ pub fn show_file_properties(path: String) -> Result<(), String> {
     }
 }
 
+fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+    if !dst.exists() {
+        std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    }
+    for entry in std::fs::read_dir(src).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let file_type = entry.file_type().map_err(|e| e.to_string())?;
+        let target = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive(&entry.path(), &target)?;
+        } else if file_type.is_file() {
+            std::fs::copy(entry.path(), &target).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn resolve_unique_copy_path(
+    target_dir: &std::path::Path,
+    filename: &std::ffi::OsStr,
+    is_dir: bool,
+) -> std::path::PathBuf {
+    let initial = target_dir.join(filename);
+    if !initial.exists() {
+        return initial;
+    }
+
+    let name_path = std::path::Path::new(filename);
+    let (stem, ext) = if is_dir {
+        (filename.to_string_lossy().to_string(), None)
+    } else {
+        (
+            name_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| filename.to_string_lossy().to_string()),
+            name_path
+                .extension()
+                .map(|e| e.to_string_lossy().to_string()),
+        )
+    };
+
+    for idx in 1..10_000 {
+        let candidate_name = match (&ext, idx) {
+            (Some(e), 1) => format!("{} - Copy.{}", stem, e),
+            (Some(e), n) => format!("{} - Copy ({}).{}", stem, n, e),
+            (None, 1) => format!("{} - Copy", stem),
+            (None, n) => format!("{} - Copy ({})", stem, n),
+        };
+        let candidate = target_dir.join(candidate_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+
+    target_dir.join(filename)
+}
+
 #[tauri::command]
 pub fn paste_file(
     app: AppHandle,
@@ -738,7 +796,7 @@ pub fn paste_file(
     let src = std::path::Path::new(&source);
     let dest_dir = std::path::Path::new(&destination_folder);
     if !src.exists() {
-        return Err("Source file does not exist".to_string());
+        return Err("Source file or folder does not exist".to_string());
     }
     let target_dir = if dest_dir.is_dir() {
         dest_dir.to_path_buf()
@@ -746,18 +804,48 @@ pub fn paste_file(
         dest_dir.parent().unwrap_or(dest_dir).to_path_buf()
     };
 
+    if src.is_dir() {
+        if let (Ok(canon_src), Ok(canon_dest)) = (src.canonicalize(), target_dir.canonicalize()) {
+            if canon_dest.starts_with(&canon_src) {
+                return Err("Cannot copy or move a folder into itself".to_string());
+            }
+        }
+    }
+
     let filename = src.file_name().ok_or("Invalid filename")?;
-    let target_path = target_dir.join(filename);
+    let is_dir = src.is_dir();
 
     if is_cut {
-        std::fs::rename(src, &target_path).map_err(|e| e.to_string())?;
-        crate::tree_sync::apply_prune_and_emit(&app, &state, &[source]);
-    } else {
-        if src.is_file() {
-            std::fs::copy(src, &target_path).map_err(|e| e.to_string())?;
-        } else {
-            return Err("Folder copy is not supported directly".to_string());
+        let target_path = target_dir.join(filename);
+        if crate::tree_sync::normalize_node_path(&source)
+            == crate::tree_sync::normalize_node_path(&target_path.to_string_lossy())
+        {
+            return Ok(());
         }
+        if target_path.exists() {
+            return Err("An item with the same name already exists in the destination folder.".to_string());
+        }
+        if std::fs::rename(src, &target_path).is_err() {
+            // Cross-drive fallback: copy then remove original
+            if is_dir {
+                copy_dir_recursive(src, &target_path)?;
+                std::fs::remove_dir_all(src).map_err(|e| e.to_string())?;
+            } else {
+                std::fs::copy(src, &target_path).map_err(|e| e.to_string())?;
+                std::fs::remove_file(src).map_err(|e| e.to_string())?;
+            }
+        }
+        let target_str = target_path.to_string_lossy().to_string();
+        crate::tree_sync::apply_tree_changes_and_emit(&app, &state, &[source], &[target_str]);
+    } else {
+        let target_path = resolve_unique_copy_path(&target_dir, filename, is_dir);
+        if is_dir {
+            copy_dir_recursive(src, &target_path)?;
+        } else {
+            std::fs::copy(src, &target_path).map_err(|e| e.to_string())?;
+        }
+        let target_str = target_path.to_string_lossy().to_string();
+        crate::tree_sync::apply_tree_changes_and_emit(&app, &state, &[], &[target_str]);
     }
     Ok(())
 }
@@ -1954,6 +2042,7 @@ pub async fn space_saver_compress(
     let mut final_bytes = 0u64;
     let mut freed_bytes = 0u64;
     let mut recycled_paths: Vec<String> = Vec::new();
+    let mut created_zip_paths: Vec<String> = Vec::new();
 
     for path_str in &options.paths {
         let p = std::path::Path::new(path_str);
@@ -2017,6 +2106,7 @@ pub async fn space_saver_compress(
                 original_bytes += orig_sz;
                 final_bytes += zip_len;
                 processed_count += 1;
+                created_zip_paths.push(zip_str);
 
                 if options.remove_original {
                     if move_path_to_trash(path_str).is_ok() {
@@ -2052,8 +2142,13 @@ pub async fn space_saver_compress(
         }
     }
 
-    if !recycled_paths.is_empty() {
-        crate::tree_sync::apply_prune_and_emit(&app, &state, &recycled_paths);
+    if !recycled_paths.is_empty() || !created_zip_paths.is_empty() {
+        crate::tree_sync::apply_tree_changes_and_emit(
+            &app,
+            &state,
+            &recycled_paths,
+            &created_zip_paths,
+        );
     }
 
     let mode_label = if options.mode == "zip" { "ZIP Archive" } else { "NTFS LZX Compression" };
@@ -2199,5 +2294,35 @@ mod tests {
         assert_eq!(with_dirs.len(), 1);
         assert!(with_dirs[0].is_dir);
         assert_eq!(with_dirs[0].path, "C:\\Projects");
+    }
+
+    #[test]
+    fn resolve_unique_copy_and_folder_copy_work_without_overwrite() {
+        let temp = std::env::temp_dir().join(format!("spydsk_copy_test_{}", std::process::id()));
+        let src_dir = temp.join("FolderA");
+        let dest_dir = temp.join("Dest");
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        std::fs::write(src_dir.join("note.txt"), b"hello").unwrap();
+
+        // First copy target is FolderA; simulate collision by creating FolderA then resolving copy
+        let first = dest_dir.join("FolderA");
+        copy_dir_recursive(&src_dir, &first).unwrap();
+        assert!(first.join("note.txt").exists());
+
+        let second = resolve_unique_copy_path(&dest_dir, std::ffi::OsStr::new("FolderA"), true);
+        assert_eq!(second.file_name().unwrap().to_str().unwrap(), "FolderA - Copy");
+        copy_dir_recursive(&src_dir, &second).unwrap();
+        assert!(second.join("note.txt").exists());
+
+        // File copy naming with extension
+        let file_dest = temp.join("Files");
+        std::fs::create_dir_all(&file_dest).unwrap();
+        std::fs::write(file_dest.join("doc.pdf"), b"1").unwrap();
+        let next_file = resolve_unique_copy_path(&file_dest, std::ffi::OsStr::new("doc.pdf"), false);
+        assert_eq!(next_file.file_name().unwrap().to_str().unwrap(), "doc - Copy.pdf");
+
+        let _ = std::fs::remove_dir_all(&temp);
     }
 }

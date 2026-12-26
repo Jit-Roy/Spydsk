@@ -101,10 +101,13 @@ export const StorageSidebar: React.FC<StorageSidebarProps> = ({
           {drives.map((d) => {
             const isSelected =
               d.mount_point.toLowerCase() === selectedPath.toLowerCase();
-            const cleanMount = d.mount_point.replace('\\', '');
-            const label = cleanMount.toLowerCase().startsWith('c')
-              ? `${cleanMount}: (${d.volume_name || 'OS'})`
-              : `${cleanMount}:`;
+            const driveRoot = d.mount_point.replace(/\\+$/, '');
+            const vol = d.volume_name?.trim();
+            const label = vol
+              ? `${driveRoot} (${vol})`
+              : driveRoot.toLowerCase().startsWith('c')
+                ? `${driveRoot} (OS)`
+                : driveRoot;
 
             return (
               <div

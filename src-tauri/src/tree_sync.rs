@@ -7,8 +7,8 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::commands::{normalize_drive_key, AppState, CategoryCache};
-use crate::fast_scanner::ScanState;
-use crate::models::ScanSummary;
+use crate::fast_scanner::{get_category_and_color, ScanState};
+use crate::models::{ExtensionStat, FileNode, ScanSummary};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ScanTreeUpdatedPayload {
@@ -256,66 +256,388 @@ pub fn prune_paths_from_scan_state(
     Some((build_summary(state), pruned_paths))
 }
 
-/// Applies `prune_paths_from_scan_state` to whichever cached drive owns `paths` (or active drive),
-/// updates cached summaries, and emits `scan-tree-updated` + `drives-updated` to the frontend.
-pub fn apply_prune_and_emit(app: &AppHandle, state: &AppState, paths: &[String]) -> bool {
-    if paths.is_empty() {
-        return false;
+fn unix_modified_secs(meta: &std::fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn find_or_create_parent_dir(
+    state: &mut ScanState,
+    path_to_id: &mut HashMap<String, usize>,
+    dir_path: &Path,
+) -> Option<usize> {
+    let dir_str = dir_path.to_string_lossy().to_string();
+    let norm = normalize_node_path(&dir_str);
+    if norm.is_empty() {
+        return None;
     }
 
-    let mut affected_drives: HashMap<String, Vec<String>> = HashMap::new();
-    for p in paths {
-        let drive_prefix = extract_drive_key(p);
-        if !drive_prefix.is_empty() {
-            affected_drives
-                .entry(drive_prefix)
-                .or_default()
-                .push(p.clone());
+    if let Some(&id) = path_to_id.get(&norm) {
+        if id < state.nodes.len() && state.nodes[id].is_dir {
+            return Some(id);
+        }
+        return None;
+    }
+
+    let root_norm = normalize_node_path(&state.root_path);
+    if norm == root_norm {
+        return Some(state.root_id);
+    }
+
+    let parent_path = dir_path.parent()?;
+    let parent_id = find_or_create_parent_dir(state, path_to_id, parent_path)?;
+
+    let new_id = state.nodes.len();
+    let name = dir_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| dir_str.clone());
+    let mod_time = std::fs::metadata(dir_path)
+        .map(|m| unix_modified_secs(&m))
+        .unwrap_or(0);
+
+    state.nodes.push(FileNode {
+        id: new_id,
+        parent_id: Some(parent_id),
+        name,
+        path: dir_str,
+        size: 0,
+        is_dir: true,
+        file_count: 0,
+        dir_count: 0,
+        children: Vec::new(),
+        extension: None,
+        modified: mod_time,
+    });
+    state.nodes[parent_id].children.push(new_id);
+    path_to_id.insert(norm, new_id);
+
+    // Count newly created intermediate directory in ancestors & total_dirs
+    let mut cur = Some(parent_id);
+    while let Some(pid) = cur {
+        if pid >= state.nodes.len() {
+            break;
+        }
+        state.nodes[pid].dir_count = state.nodes[pid].dir_count.saturating_add(1);
+        if pid == state.root_id {
+            break;
+        }
+        cur = state.nodes[pid].parent_id;
+    }
+    state.total_dirs = state.total_dirs.saturating_add(1);
+
+    Some(new_id)
+}
+
+fn insert_disk_subtree(
+    state: &mut ScanState,
+    path_to_id: &mut HashMap<String, usize>,
+    ext_additions: &mut HashMap<String, (u64, usize)>,
+    parent_id: usize,
+    disk_path: &Path,
+) -> (u64, u64, u64) {
+    let Ok(meta) = std::fs::symlink_metadata(disk_path) else {
+        return (0, 0, 0);
+    };
+
+    let full_str = disk_path.to_string_lossy().to_string();
+    let norm = normalize_node_path(&full_str);
+    let name = disk_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| full_str.clone());
+    let modified = unix_modified_secs(&meta);
+
+    if meta.is_dir() {
+        let dir_id = state.nodes.len();
+        state.nodes.push(FileNode {
+            id: dir_id,
+            parent_id: Some(parent_id),
+            name,
+            path: full_str,
+            size: 0,
+            is_dir: true,
+            file_count: 0,
+            dir_count: 0,
+            children: Vec::new(),
+            extension: None,
+            modified,
+        });
+        state.nodes[parent_id].children.push(dir_id);
+        path_to_id.insert(norm, dir_id);
+
+        let mut dir_bytes = 0u64;
+        let mut dir_files = 0u64;
+        let mut desc_dirs = 0u64;
+
+        if let Ok(entries) = std::fs::read_dir(disk_path) {
+            for entry in entries.flatten() {
+                let child_path = entry.path();
+                let (cb, cf, cd) =
+                    insert_disk_subtree(state, path_to_id, ext_additions, dir_id, &child_path);
+                dir_bytes += cb;
+                dir_files += cf;
+                desc_dirs += cd;
+            }
+        }
+
+        state.nodes[dir_id].size = dir_bytes;
+        state.nodes[dir_id].file_count = dir_files as u32;
+        state.nodes[dir_id].dir_count = desc_dirs as u32;
+
+        // Caller expects +1 dir for `dir_id` itself
+        (dir_bytes, dir_files, desc_dirs + 1)
+    } else if meta.is_file() {
+        let file_size = meta.len();
+        let ext = disk_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_lowercase())
+            .filter(|e| !e.is_empty());
+
+        if let Some(ref e) = ext {
+            let entry = ext_additions.entry(e.clone()).or_insert((0, 0));
+            entry.0 += file_size;
+            entry.1 += 1;
+        }
+
+        let file_id = state.nodes.len();
+        state.nodes.push(FileNode {
+            id: file_id,
+            parent_id: Some(parent_id),
+            name,
+            path: full_str,
+            size: file_size,
+            is_dir: false,
+            file_count: 1,
+            dir_count: 0,
+            children: Vec::new(),
+            extension: ext,
+            modified,
+        });
+        state.nodes[parent_id].children.push(file_id);
+        path_to_id.insert(norm, file_id);
+
+        (file_size, 1, 0)
+    } else {
+        (0, 0, 0)
+    }
+}
+
+/// Inserts or updates `target_paths` from disk into `ScanState` (replacing any stale entries
+/// at those paths), updating parent sizes/counts, extension stats, and `ScanSummary`.
+pub fn upsert_paths_into_scan_state(
+    state: &mut ScanState,
+    category_cache: &CategoryCache,
+    target_paths: &[String],
+) -> Option<ScanSummary> {
+    if state.nodes.is_empty() || target_paths.is_empty() {
+        return None;
+    }
+
+    // Deduplicate existing targets and prune stale versions first so replacement is clean
+    let existing_targets: Vec<String> = target_paths
+        .iter()
+        .filter(|p| Path::new(p).exists())
+        .cloned()
+        .collect();
+    if existing_targets.is_empty() {
+        return None;
+    }
+
+    prune_paths_from_scan_state(state, category_cache, &existing_targets);
+
+    let mut path_to_id: HashMap<String, usize> = HashMap::with_capacity(state.nodes.len());
+    for node in &state.nodes {
+        if !node.path.is_empty() {
+            path_to_id.insert(normalize_node_path(&node.path), node.id);
         }
     }
 
-    let active_key = state
-        .active_drive
-        .read()
-        .map(|g| g.clone())
-        .unwrap_or_default();
+    let mut ext_additions: HashMap<String, (u64, usize)> = HashMap::new();
+    let mut added_any = false;
 
-    let mut updated_any = false;
+    for raw in existing_targets {
+        let p = Path::new(&raw);
+        let Some(parent_path) = p.parent() else {
+            continue;
+        };
+        let Some(parent_id) = find_or_create_parent_dir(state, &mut path_to_id, parent_path) else {
+            continue;
+        };
+
+        let (added_bytes, added_files, added_dirs) =
+            insert_disk_subtree(state, &mut path_to_id, &mut ext_additions, parent_id, p);
+
+        if added_bytes == 0 && added_files == 0 && added_dirs == 0 {
+            continue;
+        }
+        added_any = true;
+
+        let mut cur = Some(parent_id);
+        while let Some(pid) = cur {
+            if pid >= state.nodes.len() {
+                break;
+            }
+            state.nodes[pid].size = state.nodes[pid].size.saturating_add(added_bytes);
+            state.nodes[pid].file_count = state.nodes[pid]
+                .file_count
+                .saturating_add(added_files as u32);
+            state.nodes[pid].dir_count = state.nodes[pid]
+                .dir_count
+                .saturating_add(added_dirs as u32);
+            if pid == state.root_id {
+                break;
+            }
+            cur = state.nodes[pid].parent_id;
+        }
+
+        state.total_bytes = state.total_bytes.saturating_add(added_bytes);
+        state.total_files = state.total_files.saturating_add(added_files);
+        state.total_dirs = state.total_dirs.saturating_add(added_dirs);
+    }
+
+    if !added_any {
+        return None;
+    }
+
+    if !ext_additions.is_empty() {
+        for (ext, (bytes, count)) in ext_additions {
+            if let Some(stat) = state
+                .extension_stats
+                .iter_mut()
+                .find(|s| s.extension == ext)
+            {
+                stat.total_size = stat.total_size.saturating_add(bytes);
+                stat.file_count = stat.file_count.saturating_add(count);
+            } else {
+                let (cat, col) = get_category_and_color(&ext);
+                state.extension_stats.push(ExtensionStat {
+                    extension: ext,
+                    category: cat.to_string(),
+                    color: col.to_string(),
+                    total_size: bytes,
+                    file_count: count,
+                    percentage: 0.0,
+                });
+            }
+        }
+        let total_f = state.total_bytes.max(1) as f64;
+        for stat in &mut state.extension_stats {
+            stat.percentage = (stat.total_size as f64 / total_f) * 100.0;
+        }
+        state
+            .extension_stats
+            .sort_unstable_by_key(|s| std::cmp::Reverse(s.total_size));
+    }
+
+    if let Ok(mut cat_cache) = category_cache.write() {
+        cat_cache.clear();
+    }
+
+    Some(build_summary(state))
+}
+
+/// Applies batched prunes and disk-upserts across cached drives, updating summaries
+/// and emitting `scan-tree-updated` + `drives-updated` to the frontend.
+pub fn apply_tree_changes_and_emit(
+    app: &AppHandle,
+    state: &AppState,
+    pruned_paths: &[String],
+    upserted_paths: &[String],
+) -> bool {
+    if pruned_paths.is_empty() && upserted_paths.is_empty() {
+        return false;
+    }
+
+    let mut prunes_by_drive: HashMap<String, Vec<String>> = HashMap::new();
+    for p in pruned_paths {
+        let dk = extract_drive_key(p);
+        if !dk.is_empty() {
+            prunes_by_drive.entry(dk).or_default().push(p.clone());
+        }
+    }
+
+    let mut upserts_by_drive: HashMap<String, Vec<String>> = HashMap::new();
+    for p in upserted_paths {
+        let dk = extract_drive_key(p);
+        if !dk.is_empty() {
+            upserts_by_drive.entry(dk).or_default().push(p.clone());
+        }
+    }
+
+    let all_drives: HashSet<String> = prunes_by_drive
+        .keys()
+        .chain(upserts_by_drive.keys())
+        .cloned()
+        .collect();
+
     let mut updated_summaries: Vec<(String, ScanSummary, Vec<String>)> = Vec::new();
 
     if let Ok(mut caches) = state.drive_caches.write() {
-        for (drive_key, drive_paths) in affected_drives {
+        for drive_key in all_drives {
             if let Some(cache) = caches.get_mut(&drive_key) {
                 if let Ok(mut scan_guard) = cache.scan_state.write() {
-                    if let Some((new_summary, pruned)) = prune_paths_from_scan_state(
-                        &mut scan_guard,
-                        &cache.category_tree_cache,
-                        &drive_paths,
-                    ) {
-                        cache.summary = new_summary.clone();
-                        updated_any = true;
-                        updated_summaries.push((drive_key, new_summary, pruned));
+                    let mut drive_changed = false;
+                    let mut removed_for_drive = Vec::new();
+                    let mut latest_summary = None;
+
+                    if let Some(to_prune) = prunes_by_drive.get(&drive_key) {
+                        if let Some((sum, pruned)) = prune_paths_from_scan_state(
+                            &mut scan_guard,
+                            &cache.category_tree_cache,
+                            to_prune,
+                        ) {
+                            drive_changed = true;
+                            removed_for_drive = pruned;
+                            latest_summary = Some(sum);
+                        }
+                    }
+
+                    if let Some(to_upsert) = upserts_by_drive.get(&drive_key) {
+                        if let Some(sum) = upsert_paths_into_scan_state(
+                            &mut scan_guard,
+                            &cache.category_tree_cache,
+                            to_upsert,
+                        ) {
+                            drive_changed = true;
+                            latest_summary = Some(sum);
+                        }
+                    }
+
+                    if drive_changed {
+                        if let Some(sum) = latest_summary {
+                            cache.summary = sum.clone();
+                            updated_summaries.push((drive_key, sum, removed_for_drive));
+                        }
                     }
                 }
             }
         }
     }
 
-    if updated_any {
-        for (drive_key, new_summary, pruned_paths) in updated_summaries {
-            // Only notify or tag drive_key so frontend updates active cache / UI cleanly
+    if !updated_summaries.is_empty() {
+        for (drive_key, new_summary, removed_paths) in updated_summaries {
             let payload = ScanTreeUpdatedPayload {
-                drive_key: drive_key.clone(),
+                drive_key,
                 summary: new_summary,
-                removed_paths: pruned_paths,
+                removed_paths,
             };
             let _ = app.emit("scan-tree-updated", payload);
-            let _ = active_key;
         }
         let _ = app.emit("drives-updated", ());
+        true
+    } else {
+        false
     }
+}
 
-    updated_any
+/// Convenience wrapper for removal-only updates.
+pub fn apply_prune_and_emit(app: &AppHandle, state: &AppState, paths: &[String]) -> bool {
+    apply_tree_changes_and_emit(app, state, paths, &[])
 }
 
 pub fn extract_drive_key(path: &str) -> String {
@@ -761,5 +1083,76 @@ mod tests {
         assert_eq!(state.nodes[0].children, vec![5]);
         assert_eq!(state.extension_stats.len(), 1);
         assert_eq!(state.extension_stats[0].extension, "png");
+    }
+
+    #[test]
+    fn upsert_subtree_adds_directory_files_and_updates_stats() {
+        let temp = std::env::temp_dir().join(format!(
+            "spydsk_upsert_test_{}",
+            std::process::id()
+        ));
+        let root_dir = temp.join("Root");
+        let work_dir = root_dir.join("Work");
+        let pasted_dir = work_dir.join("PastedFolder");
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(&pasted_dir).unwrap();
+        std::fs::write(pasted_dir.join("hello.zip"), vec![0u8; 400]).unwrap();
+
+        let mut state = ScanState {
+            nodes: vec![
+                FileNode {
+                    id: 0,
+                    parent_id: None,
+                    name: root_dir.to_string_lossy().to_string(),
+                    path: root_dir.to_string_lossy().to_string(),
+                    size: 100,
+                    is_dir: true,
+                    file_count: 1,
+                    dir_count: 1,
+                    children: vec![1],
+                    extension: None,
+                    modified: 0,
+                },
+                FileNode {
+                    id: 1,
+                    parent_id: Some(0),
+                    name: "Work".into(),
+                    path: work_dir.to_string_lossy().to_string(),
+                    size: 100,
+                    is_dir: true,
+                    file_count: 1,
+                    dir_count: 0,
+                    children: vec![],
+                    extension: None,
+                    modified: 0,
+                },
+            ],
+            root_id: 0,
+            extension_stats: vec![],
+            total_files: 1,
+            total_dirs: 1,
+            total_bytes: 100,
+            elapsed_ms: 5,
+            root_path: root_dir.to_string_lossy().to_string(),
+        };
+        let cache = Arc::new(RwLock::new(HashMap::new()));
+
+        let summary = upsert_paths_into_scan_state(
+            &mut state,
+            &cache,
+            &[pasted_dir.to_string_lossy().to_string()],
+        )
+        .expect("should upsert PastedFolder");
+
+        assert_eq!(summary.total_bytes, 500);
+        assert_eq!(summary.total_files, 2);
+        assert_eq!(summary.total_dirs, 2);
+        assert_eq!(state.nodes[1].size, 500);
+        assert_eq!(state.nodes[1].dir_count, 1);
+        assert_eq!(state.extension_stats.len(), 1);
+        assert_eq!(state.extension_stats[0].extension, "zip");
+        assert_eq!(state.extension_stats[0].total_size, 400);
+
+        let _ = std::fs::remove_dir_all(&temp);
     }
 }
