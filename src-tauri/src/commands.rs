@@ -47,6 +47,7 @@ pub struct AppState {
     pub deep_clean_cache: crate::deep_clean::DeepCleanCache,
     pub cancel_flag: Arc<AtomicBool>,
     pub is_scanning: Arc<AtomicBool>,
+    pub sync_tracker: Arc<crate::tree_sync::SyncTracker>,
 }
 
 impl AppState {
@@ -57,6 +58,7 @@ impl AppState {
             deep_clean_cache: Arc::new(RwLock::new(std::collections::HashMap::new())),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             is_scanning: Arc::new(AtomicBool::new(false)),
+            sync_tracker: Arc::new(crate::tree_sync::SyncTracker::new()),
         }
     }
 
@@ -111,6 +113,7 @@ pub async fn start_scan(
     let is_scanning = Arc::clone(&state.is_scanning);
     let drive_caches = Arc::clone(&state.drive_caches);
     let active_drive = Arc::clone(&state.active_drive);
+    let sync_tracker = Arc::clone(&state.sync_tracker);
     let scan_key = normalize_drive_key(&path);
 
     let res = tauri::async_runtime::spawn_blocking(move || {
@@ -144,8 +147,14 @@ pub async fn start_scan(
                     caches.insert(key.clone(), entry);
                 }
                 if let Ok(mut active) = active_drive.write() {
-                    *active = key;
+                    *active = key.clone();
                 }
+
+                // Clear stale queued deletions for this drive since scan is now fresh, then ensure watcher runs.
+                if let Ok(mut pending) = sync_tracker.pending_deleted_paths.lock() {
+                    pending.remove(&key);
+                }
+                crate::tree_sync::start_drive_watcher(key, summary.root_path.clone(), sync_tracker);
 
                 Ok(summary)
             }
@@ -398,20 +407,19 @@ pub fn get_extension_stats(state: State<'_, AppState>) -> Result<Vec<ExtensionSt
     Ok(guard.extension_stats.clone())
 }
 
-#[tauri::command]
-pub fn get_files_by_filter(
-    state: State<'_, AppState>,
+pub fn filter_nodes_for_view(
+    nodes: &[FileNode],
+    root_id: usize,
+    total_bytes: u64,
     extension: Option<String>,
     category: Option<String>,
     min_size_bytes: Option<u64>,
+    search: Option<String>,
+    include_dirs: Option<bool>,
     limit: Option<usize>,
-) -> Result<Vec<FileNodeDto>, String> {
-    let Some(cache) = state.active_cache()? else {
-        return Ok(Vec::new());
-    };
-    let guard = cache.scan_state.read().map_err(|e| e.to_string())?;
-    if guard.nodes.is_empty() {
-        return Ok(Vec::new());
+) -> Vec<FileNodeDto> {
+    if nodes.is_empty() {
+        return Vec::new();
     }
 
     let ext_target = extension
@@ -421,77 +429,150 @@ pub fn get_files_by_filter(
     let cat_target = category
         .as_deref()
         .map(|c| c.to_lowercase())
-        .filter(|c| c != "all");
+        .filter(|c| !c.is_empty() && c != "all");
     let min_size = min_size_bytes.unwrap_or(0);
+    let search_query = search
+        .as_deref()
+        .map(|s| s.trim().replace('/', "\\").to_lowercase())
+        .filter(|s| !s.is_empty());
+    let match_full_path = search_query
+        .as_deref()
+        .map(|s| s.contains('\\'))
+        .unwrap_or(false);
+    let allow_dirs = include_dirs.unwrap_or(false);
 
-    let mut matches: Vec<&FileNode> = guard
-        .nodes
-        .iter()
-        .filter(|node| {
+    let need_filtered_tree = allow_dirs && ext_target.is_none() && (cat_target.is_some() || min_size > 0);
+    let filtered_stats = if need_filtered_tree {
+        Some(compute_filtered_tree_stats(
+            nodes,
+            cat_target.as_deref().unwrap_or("all"),
+            min_size,
+        ))
+    } else {
+        None
+    };
+
+    let mut matches: Vec<(usize, u64, u32)> = Vec::new();
+
+    for node in nodes {
+        if node.id == root_id || node.path.is_empty() {
+            continue;
+        }
+        if node.is_dir {
+            if !allow_dirs || ext_target.is_some() {
+                continue;
+            }
+        }
+
+        if let Some(ref q) = search_query {
+            let haystack = if match_full_path {
+                node.path.to_lowercase()
+            } else {
+                node.name.to_lowercase()
+            };
+            if !haystack.contains(q.as_str()) {
+                continue;
+            }
+        }
+
+        let (eff_size, eff_count) = if let Some((ref f_sizes, ref f_counts)) = filtered_stats {
             if node.is_dir {
-                return false;
-            }
-            if min_size > 0 && node.size < min_size {
-                return false;
-            }
-            if let Some(ref ext) = ext_target {
-                let node_ext = node.extension.as_deref().unwrap_or("").to_lowercase();
-                if &node_ext != ext {
-                    return false;
+                let cnt = f_counts.get(node.id).copied().unwrap_or(0);
+                if cnt == 0 {
+                    continue;
                 }
-            }
-            if let Some(ref cat) = cat_target {
-                let node_ext = node.extension.as_deref().unwrap_or("");
-                let (node_cat, _) = get_category_and_color(node_ext);
-                let cat_lower = node_cat.to_lowercase();
-                if cat == "other" || cat == "others" {
-                    if cat_lower == "image" || cat_lower == "video" || cat_lower == "archive" || cat_lower == "document" {
-                        return false;
-                    }
-                } else if cat == "zip" || cat == "archive" || cat == "archives" {
-                    if cat_lower != "archive" {
-                        return false;
-                    }
-                } else if cat_lower != *cat && format!("{}s", cat_lower) != *cat {
-                    return false;
+                (f_sizes.get(node.id).copied().unwrap_or(0), cnt)
+            } else {
+                let cnt = f_counts.get(node.id).copied().unwrap_or(0);
+                if cnt == 0 || node.size < min_size {
+                    continue;
                 }
+                (node.size, 0)
             }
-            true
-        })
-        .collect();
+        } else {
+            if !node.is_dir {
+                if min_size > 0 && node.size < min_size {
+                    continue;
+                }
+                if let Some(ref ext) = ext_target {
+                    let node_ext = node.extension.as_deref().unwrap_or("").to_lowercase();
+                    if &node_ext != ext {
+                        continue;
+                    }
+                }
+                if let Some(ref cat) = cat_target {
+                    if !matches_category(node.extension.as_deref(), cat) {
+                        continue;
+                    }
+                }
+                (node.size, 0)
+            } else {
+                (node.size, node.file_count)
+            }
+        };
 
-    // Sort by size descending (largest files first)
-    matches.sort_unstable_by_key(|a| std::cmp::Reverse(a.size));
+        matches.push((node.id, eff_size, eff_count));
+    }
+
+    // Sort by effective size descending (largest items first)
+    matches.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
 
     let max_count = limit.unwrap_or(2000).min(matches.len());
-    let total_scanned_size = guard.total_bytes.max(1) as f64;
+    let total_scanned_size = total_bytes.max(1) as f64;
 
-    let dtos: Vec<FileNodeDto> = matches[..max_count]
+    matches[..max_count]
         .iter()
-        .map(|node| {
-            let pct = (node.size as f64 / total_scanned_size) * 100.0;
+        .map(|&(id, eff_size, eff_count)| {
+            let node = &nodes[id];
+            let pct = (eff_size as f64 / total_scanned_size) * 100.0;
             FileNodeDto {
                 id: node.id,
                 parent_id: node.parent_id,
                 name: node.name.clone(),
                 path: node.path.clone(),
-                size: node.size,
-                is_dir: false,
-                file_count: 0,
-                dir_count: 0,
-                has_children: false,
+                size: eff_size,
+                is_dir: node.is_dir,
+                file_count: eff_count,
+                dir_count: node.dir_count,
+                has_children: node.is_dir && !node.children.is_empty(),
                 extension: node.extension.clone(),
                 percentage_of_parent: pct,
                 modified: node.modified,
             }
         })
-        .collect();
-
-    Ok(dtos)
+        .collect()
 }
 
 #[tauri::command]
-pub fn open_in_explorer(path: String) -> Result<(), String> {
+pub fn get_files_by_filter(
+    state: State<'_, AppState>,
+    extension: Option<String>,
+    category: Option<String>,
+    min_size_bytes: Option<u64>,
+    search: Option<String>,
+    include_dirs: Option<bool>,
+    limit: Option<usize>,
+) -> Result<Vec<FileNodeDto>, String> {
+    let Some(cache) = state.active_cache()? else {
+        return Ok(Vec::new());
+    };
+    let guard = cache.scan_state.read().map_err(|e| e.to_string())?;
+    Ok(filter_nodes_for_view(
+        &guard.nodes,
+        guard.root_id,
+        guard.total_bytes,
+        extension,
+        category,
+        min_size_bytes,
+        search,
+        include_dirs,
+        limit,
+    ))
+}
+
+#[tauri::command]
+pub fn open_in_explorer(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    state.sync_tracker.record_path(&path);
     #[cfg(windows)]
     {
         use std::process::Command;
@@ -518,7 +599,11 @@ pub fn open_in_explorer(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn delete_to_trash(path: String) -> Result<(), String> {
+pub fn delete_to_trash(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -545,6 +630,7 @@ pub fn delete_to_trash(path: String) -> Result<(), String> {
 
         let result = unsafe { SHFileOperationW(&mut file_op) };
         if result == 0 {
+            crate::tree_sync::apply_prune_and_emit(&app, &state, &[path]);
             Ok(())
         } else {
             Err(format!("Failed to recycle file: error code {}", result))
@@ -552,12 +638,15 @@ pub fn delete_to_trash(path: String) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        std::fs::remove_file(&path).map_err(|e| e.to_string())
+        std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+        crate::tree_sync::apply_prune_and_emit(&app, &state, &[path]);
+        Ok(())
     }
 }
 
 #[tauri::command]
-pub fn open_file(path: String) -> Result<(), String> {
+pub fn open_file(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    state.sync_tracker.record_path(&path);
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -614,13 +703,16 @@ pub fn open_file(path: String) -> Result<(), String> {
 pub fn show_file_properties(path: String) -> Result<(), String> {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         use std::process::Command;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let script = format!(
             "$item = Get-Item -LiteralPath '{}' -ErrorAction SilentlyContinue; if ($item) {{ $shell = New-Object -ComObject Shell.Application; $folder = $shell.NameSpace($item.DirectoryName); if ($folder) {{ $file = $folder.ParseName($item.Name); if ($file) {{ $file.InvokeVerb('Properties') }} }} }}",
             path.replace("'", "''")
         );
         Command::new("powershell")
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -633,7 +725,13 @@ pub fn show_file_properties(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn paste_file(source: String, destination_folder: String, is_cut: bool) -> Result<(), String> {
+pub fn paste_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source: String,
+    destination_folder: String,
+    is_cut: bool,
+) -> Result<(), String> {
     let src = std::path::Path::new(&source);
     let dest_dir = std::path::Path::new(&destination_folder);
     if !src.exists() {
@@ -650,6 +748,7 @@ pub fn paste_file(source: String, destination_folder: String, is_cut: bool) -> R
 
     if is_cut {
         std::fs::rename(src, &target_path).map_err(|e| e.to_string())?;
+        crate::tree_sync::apply_prune_and_emit(&app, &state, &[source]);
     } else {
         if src.is_file() {
             std::fs::copy(src, &target_path).map_err(|e| e.to_string())?;
@@ -658,6 +757,16 @@ pub fn paste_file(source: String, destination_folder: String, is_cut: bool) -> R
         }
     }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn reconcile_scan_state(app: AppHandle) -> Result<bool, String> {
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        crate::tree_sync::reconcile_all_scanned_drives(&app)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(res)
 }
 
 #[tauri::command]
@@ -1986,5 +2095,97 @@ pub fn pick_folder() -> Result<Option<String>, String> {
     #[cfg(not(windows))]
     {
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_nodes_search_finds_nested_small_files_and_dirs() {
+        let mut nodes = vec![FileNode {
+            id: 0,
+            parent_id: None,
+            name: "C:\\".into(),
+            path: "C:\\".into(),
+            size: 100_000,
+            is_dir: true,
+            file_count: 3,
+            dir_count: 1,
+            children: vec![1, 2],
+            extension: None,
+            modified: 0,
+        }];
+        nodes.push(FileNode {
+            id: 1,
+            parent_id: Some(0),
+            name: "Projects".into(),
+            path: "C:\\Projects".into(),
+            size: 10_000,
+            is_dir: true,
+            file_count: 2,
+            dir_count: 0,
+            children: vec![3],
+            extension: None,
+            modified: 0,
+        });
+        nodes.push(FileNode {
+            id: 2,
+            parent_id: Some(0),
+            name: "huge_movie.mkv".into(),
+            path: "C:\\huge_movie.mkv".into(),
+            size: 90_000,
+            is_dir: false,
+            file_count: 1,
+            dir_count: 0,
+            children: vec![],
+            extension: Some("mkv".into()),
+            modified: 0,
+        });
+        nodes.push(FileNode {
+            id: 3,
+            parent_id: Some(1),
+            name: "annual_report.pdf".into(),
+            path: "C:\\Projects\\annual_report.pdf".into(),
+            size: 1_500,
+            is_dir: false,
+            file_count: 1,
+            dir_count: 0,
+            children: vec![],
+            extension: Some("pdf".into()),
+            modified: 0,
+        });
+
+        // Search files only, limit = 1 (still finds annual_report.pdf below huge_movie.mkv!)
+        let files_only = filter_nodes_for_view(
+            &nodes,
+            0,
+            100_000,
+            None,
+            None,
+            None,
+            Some("report".into()),
+            Some(false),
+            Some(1),
+        );
+        assert_eq!(files_only.len(), 1);
+        assert_eq!(files_only[0].name, "annual_report.pdf");
+
+        // Search with include_dirs = true finds folder "Projects"
+        let with_dirs = filter_nodes_for_view(
+            &nodes,
+            0,
+            100_000,
+            None,
+            None,
+            None,
+            Some("proj".into()),
+            Some(true),
+            Some(50),
+        );
+        assert_eq!(with_dirs.len(), 1);
+        assert!(with_dirs[0].is_dir);
+        assert_eq!(with_dirs[0].path, "C:\\Projects");
     }
 }

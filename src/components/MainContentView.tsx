@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import {
   Folder,
   File,
@@ -25,8 +26,20 @@ import {
   Loader2,
   RefreshCw,
 } from 'lucide-react';
-import { FileNodeDto, ScanProgress, CategoryFilterType, AppSettings } from '../types';
-import { formatBytes, formatDate, handleHorizontalToolbarWheel } from '../utils';
+import { FileNodeDto, ScanProgress, ScanSummary, CategoryFilterType, AppSettings } from '../types';
+import {
+  formatBytes,
+  formatDate,
+  handleHorizontalToolbarWheel,
+  normalizeDriveKey,
+  isEditableEventTarget,
+} from '../utils';
+
+interface ScanTreeUpdatedPayload {
+  drive_key: string;
+  summary: ScanSummary;
+  removed_paths: string[];
+}
 
 interface MainContentViewProps {
   rootId: number | null;
@@ -101,11 +114,22 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
   const [flatFiles, setFlatFiles] = useState<FileNodeDto[]>([]);
   const [loadingFiles, setLoadingFiles] = useState<boolean>(false);
 
-  // Search filter state beside "All" button
+  // Search filter state beside "All" button + debounced backend query
   const [searchFilter, setSearchFilter] = useState<string>('');
+  const [debouncedSearch, setDebouncedSearch] = useState<string>('');
+  const [treeSearchResults, setTreeSearchResults] = useState<FileNodeDto[]>([]);
+  const [loadingTreeSearch, setLoadingTreeSearch] = useState<boolean>(false);
+  const [treeSyncVersion, setTreeSyncVersion] = useState<number>(0);
 
-  // In-flight load guard for Tree View expansion
+  // In-flight load guard + live refs for async deletion reconciliation
   const loadingNodesRef = useRef<Set<number>>(new Set());
+  const expandedRef = useRef<{ [id: number]: boolean }>({});
+  expandedRef.current = expanded;
+  const selectedPathRef = useRef<string>(selectedPath);
+  selectedPathRef.current = selectedPath;
+  const rootIdRef = useRef<number | null>(rootId);
+  rootIdRef.current = rootId;
+  const loadChildrenRef = useRef<(nodeId: number, isRoot?: boolean) => Promise<void>>(async () => {});
 
   // Close context menu & dropdown on outside click
   useEffect(() => {
@@ -121,9 +145,59 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
+  // Debounce search query so full-drive searches remain smooth while typing
+  useEffect(() => {
+    const trimmed = searchFilter.trim();
+    if (!trimmed) {
+      setDebouncedSearch('');
+      setTreeSearchResults([]);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(trimmed);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [searchFilter]);
+
+  // Listen to backend tree updates (in-app Delete/Cut or external Explorer deletions on focus)
+  useEffect(() => {
+    const unlistenPromise = listen<ScanTreeUpdatedPayload>('scan-tree-updated', async (event) => {
+      if (normalizeDriveKey(event.payload.drive_key) !== normalizeDriveKey(selectedPathRef.current)) {
+        return;
+      }
+
+      const removedSet = new Set(
+        event.payload.removed_paths.map((p) => p.trim().replace(/\//g, '\\').toLowerCase())
+      );
+
+      setSelectedPathState((prev) =>
+        prev && removedSet.has(prev.trim().replace(/\//g, '\\').toLowerCase()) ? null : prev
+      );
+      setSelectedNode((prev) =>
+        prev && removedSet.has(prev.path.trim().replace(/\//g, '\\').toLowerCase()) ? null : prev
+      );
+
+      setTreeSyncVersion((v) => v + 1);
+
+      const curRootId = rootIdRef.current;
+      if (curRootId !== null) {
+        await loadChildrenRef.current(curRootId, true);
+        const expandedIds = Object.keys(expandedRef.current)
+          .map(Number)
+          .filter((id) => expandedRef.current[id]);
+        await Promise.all(expandedIds.map((id) => loadChildrenRef.current(id, false)));
+      }
+    });
+
+    return () => {
+      unlistenPromise.then((u) => u());
+    };
+  }, []);
+
   // Global Keyboard Shortcuts (Ctrl+C, Ctrl+X, Ctrl+V, Delete, Enter, Alt+Enter)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (isEditableEventTarget(e.target)) return;
       if (!selectedNode) return;
 
       if (e.ctrlKey && e.key.toLowerCase() === 'c') {
@@ -166,6 +240,7 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
       setExpandedFileStacks({});
       setChildrenMap({});
       setFlatFiles([]);
+      setTreeSearchResults([]);
       setSelectedPathState(null);
       setSelectedNode(null);
     }
@@ -179,6 +254,7 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
       return;
     }
 
+    let cancelled = false;
     const fetchFiles = async () => {
       setLoadingFiles(true);
       try {
@@ -189,18 +265,83 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
         const results: FileNodeDto[] = await invoke('get_files_by_filter', {
           category: catParam,
           minSizeBytes: minSizeBytes,
+          search: debouncedSearch || undefined,
+          includeDirs: false,
           limit: 2000,
         });
-        setFlatFiles(results);
+        if (!cancelled) {
+          setFlatFiles(results);
+        }
       } catch (err) {
         console.error('Failed to query files across drive:', err);
       } finally {
-        setLoadingFiles(false);
+        if (!cancelled) {
+          setLoadingFiles(false);
+        }
       }
     };
 
     fetchFiles();
-  }, [selectedCategory, activeView, rootId, selectedPath, isFlatFilesMode, settings?.minFileSizeKb]);
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    selectedCategory,
+    activeView,
+    rootId,
+    selectedPath,
+    isFlatFilesMode,
+    settings?.minFileSizeKb,
+    debouncedSearch,
+    treeSyncVersion,
+  ]);
+
+  // Full-drive search when in Tree View so nested folders & small files match too
+  useEffect(() => {
+    if (rootId === null || isFlatFilesMode || !debouncedSearch) {
+      return;
+    }
+
+    let cancelled = false;
+    const fetchTreeMatches = async () => {
+      setLoadingTreeSearch(true);
+      try {
+        const catParam =
+          selectedCategory !== 'All' ? selectedCategory.toLowerCase() : undefined;
+        const minSizeBytes = (settings?.minFileSizeKb || 0) * 1024;
+
+        const results: FileNodeDto[] = await invoke('get_files_by_filter', {
+          category: catParam,
+          minSizeBytes: minSizeBytes,
+          search: debouncedSearch,
+          includeDirs: true,
+          limit: 500,
+        });
+        if (!cancelled) {
+          setTreeSearchResults(results);
+        }
+      } catch (err) {
+        console.error('Failed to search tree nodes across drive:', err);
+      } finally {
+        if (!cancelled) {
+          setLoadingTreeSearch(false);
+        }
+      }
+    };
+
+    fetchTreeMatches();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    selectedCategory,
+    rootId,
+    selectedPath,
+    isFlatFilesMode,
+    settings?.minFileSizeKb,
+    debouncedSearch,
+    treeSyncVersion,
+  ]);
 
   const loadChildren = async (nodeId: number, isRoot = false) => {
     try {
@@ -222,6 +363,7 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
       console.error('Failed to load children for node', nodeId, err);
     }
   };
+  loadChildrenRef.current = loadChildren;
 
   const toggleExpandFolder = async (node: FileNodeDto, e?: React.MouseEvent) => {
     e?.stopPropagation();
@@ -298,6 +440,15 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
     }
   };
 
+  const handleRevealInExplorer = async (path: string) => {
+    setContextMenu(null);
+    try {
+      await invoke('open_in_explorer', { path });
+    } catch (err) {
+      console.error('Failed to reveal in explorer:', err);
+    }
+  };
+
   const handleCut = (path: string) => {
     setContextMenu(null);
     setClipboardAction({ type: 'cut', path });
@@ -330,8 +481,9 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
     setContextMenu(null);
     try {
       await invoke('delete_to_trash', { path: item.path });
-      // Remove from flat files
+      // Remove from flat files & search results
       setFlatFiles((prev) => prev.filter((f) => f.path !== item.path));
+      setTreeSearchResults((prev) => prev.filter((f) => f.path !== item.path));
       // Remove from rootNodes
       setRootNodes((prev) => prev.filter((f) => f.path !== item.path));
       // Remove from children map
@@ -393,7 +545,8 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
     nodes: FileNodeDto[],
     depth = 0,
     parentPath = selectedPath,
-    parentSize = 1
+    parentSize = 1,
+    flattenSearchFiles = false
   ): React.ReactNode => {
     const visibleNodes = filterVisibleNodes(nodes);
     const subdirs = sortNodes(visibleNodes.filter((n) => n.is_dir));
@@ -405,9 +558,58 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
     const isStackExp = !!expandedFileStacks[parentId];
 
     return (
-      <React.Fragment key={`group_${parentId}_${depth}`}>
-        {/* 1. File Stack Row: [X Files in <Folder>] if direct files exist */}
-        {directFiles.length > 0 && (
+      <React.Fragment key={`group_${parentId}_${depth}_${flattenSearchFiles ? 'search' : 'tree'}`}>
+        {/* 1. File Stack Row (normal Tree View) OR Direct Matching File Rows (Tree Search View) */}
+        {directFiles.length > 0 && flattenSearchFiles && (
+          <>
+            {directFiles.map((file) => {
+              const isSelected = selectedPathState === file.path;
+              return (
+                <tr
+                  key={file.id}
+                  className={`data-row file-in-stack-row ${isSelected ? 'selected-row' : ''}`}
+                  onClick={(e) => handleRowClick(file, e)}
+                  onContextMenu={(e) => handleRowContextMenu(e, file)}
+                  onDoubleClick={() => handleOpen(file.path)}
+                >
+                  <td className="col-name" style={{ paddingLeft: `${depth * 20 + 8}px` }}>
+                    <div className="name-cell">
+                      <span className="chevron-spacer" />
+                      <File size={15} className="file-icon" />
+                      <span className="name-text" title={file.path}>
+                        {file.name}
+                      </span>
+                    </div>
+                  </td>
+
+                  <td className="col-size">{formatBytes(file.size, settings?.scanUnitFormat)}</td>
+
+                  <td className="col-pct">
+                    <div className="pct-cell">
+                      <span className="pct-number">
+                        {file.percentage_of_parent.toFixed(1)}%
+                      </span>
+                      <div className="pct-pill-track">
+                        <div
+                          className="pct-pill-fill"
+                          style={{
+                            width: `${Math.min(file.percentage_of_parent, 100)}%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  </td>
+
+                  <td className="col-files">-</td>
+                  <td className="col-folders">-</td>
+                  <td className="col-modified">{formatDate(file.modified)}</td>
+                </tr>
+              );
+            })}
+          </>
+        )}
+
+        {directFiles.length > 0 && !flattenSearchFiles && (
           <>
             <tr
               className={`data-row file-stack-row ${selectedPathState === `stack_${parentId}` ? 'selected-row' : ''
@@ -651,21 +853,24 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
     return filterIgnored(filterHidden(nodes));
   };
 
+  const activeSearchQuery = searchFilter.trim().toLowerCase();
   const maxFilteredSize = flatFiles.length > 0 ? flatFiles[0].size : 1;
   const filteredFlatFiles = filterVisibleNodes(flatFiles);
   const sortedFlatFiles = sortNodes(filteredFlatFiles);
 
-  const displayedFlatFiles = searchFilter.trim()
-    ? sortedFlatFiles.filter((f) =>
-      f.name.toLowerCase().includes(searchFilter.trim().toLowerCase())
-    )
+  const displayedFlatFiles = activeSearchQuery
+    ? sortedFlatFiles.filter((f) => {
+        const hay = activeSearchQuery.includes('\\') || activeSearchQuery.includes('/')
+          ? f.path.toLowerCase()
+          : f.name.toLowerCase();
+        return hay.includes(activeSearchQuery.replace(/\//g, '\\'));
+      })
     : sortedFlatFiles;
 
   const filteredRootNodes = filterVisibleNodes(rootNodes);
-  const displayedTreeNodes = searchFilter.trim()
-    ? filteredRootNodes.filter((n) =>
-      n.name.toLowerCase().includes(searchFilter.trim().toLowerCase())
-    )
+  const isTreeSearchActive = !!debouncedSearch;
+  const displayedTreeNodes = isTreeSearchActive
+    ? filterVisibleNodes(treeSearchResults)
     : filteredRootNodes;
 
   return (
@@ -1007,10 +1212,10 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
                           </button>
                           <button
                             className="row-action-btn"
-                            title="Open containing folder"
+                            title="Reveal in File Explorer"
                             onClick={(e) => {
                               e.stopPropagation();
-                              handleOpen(folderPath);
+                              handleRevealInExplorer(file.path);
                             }}
                           >
                             <FolderOpen size={13} />
@@ -1060,14 +1265,31 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
               </tr>
             </thead>
             <tbody>
-              {displayedTreeNodes.length > 0 ? (
-                renderTreeRows(displayedTreeNodes, 0, selectedPath, rootNodes.reduce((a, b) => a + b.size, 0))
+              {loadingTreeSearch && isTreeSearchActive ? (
+                <tr>
+                  <td colSpan={6} className="empty-table-msg">
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                      <Loader2 size={14} className="spin-icon" />
+                      <span>Searching across {selectedPath}...</span>
+                    </span>
+                  </td>
+                </tr>
+              ) : displayedTreeNodes.length > 0 ? (
+                renderTreeRows(
+                  displayedTreeNodes,
+                  0,
+                  selectedPath,
+                  rootNodes.reduce((a, b) => a + b.size, 0),
+                  isTreeSearchActive
+                )
               ) : (
                 <tr>
                   <td colSpan={6} className="empty-table-msg">
-                    {settings?.minFileSizeKb && settings.minFileSizeKb > 0
-                      ? `No items found with size ≥ ${settings.minFileSizeValue} ${settings.minFileSizeUnit || 'KB'} on ${selectedPath}. Try lowering the Minimum File Size Filter in Settings.`
-                      : `No items found on ${selectedPath}`}
+                    {isTreeSearchActive
+                      ? `No matching files or folders found for "${debouncedSearch}" on ${selectedPath}`
+                      : settings?.minFileSizeKb && settings.minFileSizeKb > 0
+                        ? `No items found with size ≥ ${settings.minFileSizeValue} ${settings.minFileSizeUnit || 'KB'} on ${selectedPath}. Try lowering the Minimum File Size Filter in Settings.`
+                        : `No items found on ${selectedPath}`}
                   </td>
                 </tr>
               )}
@@ -1092,6 +1314,16 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
               <span>Open</span>
             </div>
             <span className="ctx-shortcut">Enter</span>
+          </div>
+
+          <div
+            className="ctx-menu-item"
+            onClick={() => handleRevealInExplorer(contextMenu.item.path)}
+          >
+            <div className="ctx-item-left">
+              <FolderOpen size={14} className="ctx-icon" />
+              <span>Reveal in File Explorer</span>
+            </div>
           </div>
 
           <div className="ctx-menu-divider" />

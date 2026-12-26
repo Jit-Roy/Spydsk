@@ -48,3 +48,20 @@ export function handleHorizontalToolbarWheel(e: {
     el.scrollLeft += e.deltaY;
   }
 }
+
+export function normalizeDriveKey(path: string): string {
+  const cleaned = path.trim().replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+  return cleaned.length === 2 && cleaned.endsWith(':') ? `${cleaned}\\` : cleaned;
+}
+
+export function isEditableEventTarget(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  if (!el) return false;
+  const tag = el.tagName;
+  return (
+    tag === 'INPUT' ||
+    tag === 'TEXTAREA' ||
+    tag === 'SELECT' ||
+    el.isContentEditable
+  );
+}

@@ -3,6 +3,7 @@ pub mod commands;
 pub mod deep_clean;
 pub mod fast_scanner;
 pub mod models;
+pub mod tree_sync;
 pub mod treemap;
 pub mod window_state;
 pub mod windows_drives;
@@ -63,6 +64,7 @@ pub fn run() {
             set_window_draggable,
             reveal_main_window,
             switch_active_drive,
+            reconcile_scan_state,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Spydsk application");

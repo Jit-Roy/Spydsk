@@ -354,6 +354,12 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
         WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
             capture_and_persist_window(window, false);
         }
+        WindowEvent::Focused(true) => {
+            let app = window.app_handle().clone();
+            std::thread::spawn(move || {
+                crate::tree_sync::reconcile_all_scanned_drives(&app);
+            });
+        }
         WindowEvent::Focused(false) | WindowEvent::CloseRequested { .. } => {
             capture_and_persist_window(window, true);
         }

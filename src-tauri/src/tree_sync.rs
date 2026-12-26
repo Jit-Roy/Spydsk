@@ -1,0 +1,765 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::commands::{normalize_drive_key, AppState, CategoryCache};
+use crate::fast_scanner::ScanState;
+use crate::models::ScanSummary;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ScanTreeUpdatedPayload {
+    pub drive_key: String,
+    pub summary: ScanSummary,
+    pub removed_paths: Vec<String>,
+}
+
+pub struct SyncTracker {
+    pub tracked_paths: Mutex<VecDeque<String>>,
+    pub pending_deleted_paths: Mutex<HashMap<String, HashSet<String>>>,
+    pub watched_drives: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    pub is_reconciling: AtomicBool,
+}
+
+impl SyncTracker {
+    pub fn new() -> Self {
+        Self {
+            tracked_paths: Mutex::new(VecDeque::with_capacity(512)),
+            pending_deleted_paths: Mutex::new(HashMap::new()),
+            watched_drives: Mutex::new(HashMap::new()),
+            is_reconciling: AtomicBool::new(false),
+        }
+    }
+
+    pub fn record_path(&self, raw_path: &str) {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Ok(mut q) = self.tracked_paths.lock() else {
+            return;
+        };
+
+        let mut push_unique = |p: String| {
+            let norm = normalize_node_path(&p);
+            if norm.is_empty() {
+                return;
+            }
+            if !q.iter().any(|existing| normalize_node_path(existing) == norm) {
+                if q.len() >= 500 {
+                    q.pop_front();
+                }
+                q.push_back(p);
+            }
+        };
+
+        push_unique(trimmed.to_string());
+        if let Some(parent) = Path::new(trimmed).parent() {
+            if let Some(parent_str) = parent.to_str() {
+                // Avoid tracking drive root itself as a removable entity, track subfolders
+                if normalize_drive_key(parent_str) != normalize_node_path(parent_str) {
+                    push_unique(parent_str.to_string());
+                }
+            }
+        }
+    }
+}
+
+impl Default for SyncTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub fn normalize_node_path(path: &str) -> String {
+    let replaced = path.trim().replace('/', "\\").to_lowercase();
+    if replaced.len() <= 3 && replaced.ends_with(":\\") {
+        return replaced;
+    }
+    let trimmed = replaced.trim_end_matches('\\').to_string();
+    if trimmed.len() == 2 && trimmed.ends_with(':') {
+        format!("{}\\", trimmed)
+    } else {
+        trimmed
+    }
+}
+
+fn build_summary(state: &ScanState) -> ScanSummary {
+    ScanSummary {
+        root_id: state.root_id,
+        root_path: state.root_path.clone(),
+        total_files: state.total_files,
+        total_dirs: state.total_dirs,
+        total_bytes: state.total_bytes,
+        elapsed_ms: state.elapsed_ms,
+    }
+}
+
+/// Surgically removes `target_paths` (and their subtrees) from `ScanState`,
+/// subtracting size, file count, directory count, and extension stats cleanly up to `root_id`.
+pub fn prune_paths_from_scan_state(
+    state: &mut ScanState,
+    category_cache: &CategoryCache,
+    target_paths: &[String],
+) -> Option<(ScanSummary, Vec<String>)> {
+    if state.nodes.is_empty() || target_paths.is_empty() {
+        return None;
+    }
+
+    let target_set: HashSet<String> = target_paths
+        .iter()
+        .map(|p| normalize_node_path(p))
+        .filter(|p| !p.is_empty())
+        .collect();
+
+    if target_set.is_empty() {
+        return None;
+    }
+
+    let n = state.nodes.len();
+    let mut matched_ids: Vec<usize> = Vec::new();
+    let mut matched_set: HashSet<usize> = HashSet::new();
+
+    for id in 0..n {
+        if id == state.root_id {
+            continue;
+        }
+        let node = &state.nodes[id];
+        if node.path.is_empty() {
+            continue;
+        }
+        if target_set.contains(&normalize_node_path(&node.path)) {
+            matched_ids.push(id);
+            matched_set.insert(id);
+        }
+    }
+
+    if matched_ids.is_empty() {
+        return None;
+    }
+
+    // Deduplicate nested matches: skip any node that already has an ancestor in matched_set.
+    let top_ids: Vec<usize> = matched_ids
+        .into_iter()
+        .filter(|&id| {
+            let mut cur = state.nodes[id].parent_id;
+            while let Some(pid) = cur {
+                if matched_set.contains(&pid) {
+                    return false;
+                }
+                if pid >= n || pid == state.root_id {
+                    break;
+                }
+                cur = state.nodes[pid].parent_id;
+            }
+            true
+        })
+        .collect();
+
+    let mut ext_deltas: HashMap<String, (u64, usize)> = HashMap::new();
+    let mut pruned_paths = Vec::with_capacity(top_ids.len());
+
+    for id in top_ids {
+        let is_dir = state.nodes[id].is_dir;
+        let removed_bytes = state.nodes[id].size;
+        let removed_files = if is_dir {
+            state.nodes[id].file_count as u64
+        } else {
+            1
+        };
+        let removed_dirs = if is_dir {
+            state.nodes[id].dir_count as u64 + 1
+        } else {
+            0
+        };
+        let parent_id = state.nodes[id].parent_id;
+        pruned_paths.push(state.nodes[id].path.clone());
+
+        // Traverse subtree to record extension stat deductions and tombstone nodes
+        let mut stack = vec![id];
+        while let Some(curr) = stack.pop() {
+            if curr >= n {
+                continue;
+            }
+            if state.nodes[curr].is_dir {
+                let children = std::mem::take(&mut state.nodes[curr].children);
+                for child_id in children {
+                    stack.push(child_id);
+                }
+            } else if let Some(ref ext) = state.nodes[curr].extension {
+                let entry = ext_deltas.entry(ext.clone()).or_insert((0, 0));
+                entry.0 += state.nodes[curr].size;
+                entry.1 += 1;
+            }
+            state.nodes[curr].size = 0;
+            state.nodes[curr].file_count = 0;
+            state.nodes[curr].dir_count = 0;
+            state.nodes[curr].children.clear();
+            state.nodes[curr].name.clear();
+            state.nodes[curr].path.clear();
+            state.nodes[curr].extension = None;
+        }
+
+        // Unlink from immediate parent's children vec
+        if let Some(pid) = parent_id {
+            if pid < n {
+                state.nodes[pid].children.retain(|&c| c != id);
+            }
+        }
+
+        // Propagate deltas upward to root_id
+        let mut cur_parent = parent_id;
+        while let Some(pid) = cur_parent {
+            if pid >= n {
+                break;
+            }
+            state.nodes[pid].size = state.nodes[pid].size.saturating_sub(removed_bytes);
+            state.nodes[pid].file_count = state.nodes[pid]
+                .file_count
+                .saturating_sub(removed_files as u32);
+            state.nodes[pid].dir_count = state.nodes[pid]
+                .dir_count
+                .saturating_sub(removed_dirs as u32);
+            if pid == state.root_id {
+                break;
+            }
+            cur_parent = state.nodes[pid].parent_id;
+        }
+
+        state.total_bytes = state.total_bytes.saturating_sub(removed_bytes);
+        state.total_files = state.total_files.saturating_sub(removed_files);
+        state.total_dirs = state.total_dirs.saturating_sub(removed_dirs);
+    }
+
+    if !ext_deltas.is_empty() {
+        let total_f = state.total_bytes.max(1) as f64;
+        for stat in &mut state.extension_stats {
+            if let Some((b_sub, c_sub)) = ext_deltas.get(&stat.extension) {
+                stat.total_size = stat.total_size.saturating_sub(*b_sub);
+                stat.file_count = stat.file_count.saturating_sub(*c_sub);
+            }
+            stat.percentage = (stat.total_size as f64 / total_f) * 100.0;
+        }
+        state.extension_stats.retain(|s| s.file_count > 0);
+        state
+            .extension_stats
+            .sort_unstable_by_key(|s| std::cmp::Reverse(s.total_size));
+    }
+
+    if let Ok(mut cat_cache) = category_cache.write() {
+        cat_cache.clear();
+    }
+
+    Some((build_summary(state), pruned_paths))
+}
+
+/// Applies `prune_paths_from_scan_state` to whichever cached drive owns `paths` (or active drive),
+/// updates cached summaries, and emits `scan-tree-updated` + `drives-updated` to the frontend.
+pub fn apply_prune_and_emit(app: &AppHandle, state: &AppState, paths: &[String]) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+
+    let mut affected_drives: HashMap<String, Vec<String>> = HashMap::new();
+    for p in paths {
+        let drive_prefix = extract_drive_key(p);
+        if !drive_prefix.is_empty() {
+            affected_drives
+                .entry(drive_prefix)
+                .or_default()
+                .push(p.clone());
+        }
+    }
+
+    let active_key = state
+        .active_drive
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
+    let mut updated_any = false;
+    let mut updated_summaries: Vec<(String, ScanSummary, Vec<String>)> = Vec::new();
+
+    if let Ok(mut caches) = state.drive_caches.write() {
+        for (drive_key, drive_paths) in affected_drives {
+            if let Some(cache) = caches.get_mut(&drive_key) {
+                if let Ok(mut scan_guard) = cache.scan_state.write() {
+                    if let Some((new_summary, pruned)) = prune_paths_from_scan_state(
+                        &mut scan_guard,
+                        &cache.category_tree_cache,
+                        &drive_paths,
+                    ) {
+                        cache.summary = new_summary.clone();
+                        updated_any = true;
+                        updated_summaries.push((drive_key, new_summary, pruned));
+                    }
+                }
+            }
+        }
+    }
+
+    if updated_any {
+        for (drive_key, new_summary, pruned_paths) in updated_summaries {
+            // Only notify or tag drive_key so frontend updates active cache / UI cleanly
+            let payload = ScanTreeUpdatedPayload {
+                drive_key: drive_key.clone(),
+                summary: new_summary,
+                removed_paths: pruned_paths,
+            };
+            let _ = app.emit("scan-tree-updated", payload);
+            let _ = active_key;
+        }
+        let _ = app.emit("drives-updated", ());
+    }
+
+    updated_any
+}
+
+pub fn extract_drive_key(path: &str) -> String {
+    let trimmed = path.trim().replace('/', "\\");
+    if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
+        let drive_char = (trimmed.as_bytes()[0] as char).to_ascii_lowercase();
+        return format!("{}:\\", drive_char);
+    }
+    normalize_drive_key(path)
+}
+
+pub fn start_drive_watcher(
+    drive_key: String,
+    root_path: String,
+    tracker: Arc<SyncTracker>,
+) {
+    #[cfg(windows)]
+    {
+        {
+            let Ok(mut watched) = tracker.watched_drives.lock() else {
+                return;
+            };
+            if let Some(existing_stop) = watched.get(&drive_key) {
+                if !existing_stop.load(Ordering::Relaxed) {
+                    return;
+                }
+            }
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            watched.insert(drive_key.clone(), Arc::clone(&stop_flag));
+            drop(watched);
+
+            let tracker_for_thread = Arc::clone(&tracker);
+            std::thread::spawn(move || {
+                run_windows_drive_watcher(drive_key, root_path, tracker_for_thread, stop_flag);
+            });
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (drive_key, root_path, tracker);
+    }
+}
+
+#[cfg(windows)]
+fn run_windows_drive_watcher(
+    drive_key: String,
+    root_path: String,
+    tracker: Arc<SyncTracker>,
+    stop_flag: Arc<AtomicBool>,
+) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, ReadDirectoryChangesW, FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_OLD_NAME,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME,
+        FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+
+    let mut clean_root = root_path.trim().replace('/', "\\");
+    if !clean_root.ends_with('\\') {
+        clean_root.push('\\');
+    }
+    let wide_root: Vec<u16> = std::ffi::OsStr::new(&clean_root)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let handle = unsafe {
+        CreateFileW(
+            wide_root.as_ptr(),
+            FILE_LIST_DIRECTORY,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        stop_flag.store(true, Ordering::Relaxed);
+        return;
+    }
+
+    let mut buffer = vec![0u32; 16_384]; // 64 KB aligned buffer
+    let mut bytes_returned: u32 = 0;
+
+    while !stop_flag.load(Ordering::Relaxed) {
+        let ok = unsafe {
+            ReadDirectoryChangesW(
+                handle,
+                buffer.as_mut_ptr() as *mut core::ffi::c_void,
+                (buffer.len() * std::mem::size_of::<u32>()) as u32,
+                1, // bWatchSubtree
+                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME,
+                &mut bytes_returned,
+                std::ptr::null_mut(),
+                None,
+            )
+        };
+
+        if ok == 0 {
+            break;
+        }
+        if stop_flag.load(Ordering::Relaxed) {
+            break;
+        }
+        if bytes_returned == 0 {
+            continue;
+        }
+
+        let buf_ptr = buffer.as_ptr() as *const u8;
+        let max_bytes = bytes_returned as usize;
+        let mut offset = 0usize;
+        let mut batch: Vec<String> = Vec::new();
+
+        while offset + std::mem::size_of::<FILE_NOTIFY_INFORMATION>() <= max_bytes {
+            let info = unsafe { &*(buf_ptr.add(offset) as *const FILE_NOTIFY_INFORMATION) };
+            let action = info.Action;
+
+            if action == FILE_ACTION_REMOVED || action == FILE_ACTION_RENAMED_OLD_NAME {
+                let name_bytes = info.FileNameLength as usize;
+                let header_offset = std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName);
+                if offset + header_offset + name_bytes <= max_bytes {
+                    let u16_len = name_bytes / 2;
+                    let name_slice =
+                        unsafe { std::slice::from_raw_parts(info.FileName.as_ptr(), u16_len) };
+                    if let Ok(rel) = String::from_utf16(name_slice) {
+                        let rel_lower = rel.to_lowercase();
+                        if !rel_lower.starts_with("$recycle.bin\\")
+                            && !rel_lower.starts_with("system volume information\\")
+                            && !rel_lower.starts_with("windows\\prefetch\\")
+                            && !rel_lower.starts_with("windows\\temp\\")
+                        {
+                            let mut full = String::with_capacity(clean_root.len() + rel.len());
+                            full.push_str(&clean_root);
+                            full.push_str(&rel);
+                            batch.push(full);
+                        }
+                    }
+                }
+            }
+
+            if info.NextEntryOffset == 0 {
+                break;
+            }
+            offset += info.NextEntryOffset as usize;
+        }
+
+        if !batch.is_empty() {
+            if let Ok(mut pending) = tracker.pending_deleted_paths.lock() {
+                let set = pending.entry(drive_key.clone()).or_default();
+                for p in batch {
+                    // Cap queued pending paths per drive to prevent unbounded growth during huge installs
+                    if set.len() < 10_000 {
+                        set.insert(p);
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe {
+        CloseHandle(handle);
+    }
+    stop_flag.store(true, Ordering::Relaxed);
+}
+
+/// Checks queued watcher deletions, tracked Explorer/open paths, and top-level root children
+/// against actual disk existence, pruning any missing paths from cached ScanStates.
+pub fn reconcile_all_scanned_drives(app: &AppHandle) -> bool {
+    let state = app.state::<AppState>();
+    if state
+        .sync_tracker
+        .is_reconciling
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return false;
+    }
+
+    let result = (|| {
+        let mut candidates_by_drive: HashMap<String, Vec<String>> = HashMap::new();
+
+        // 1. Drain watcher-reported REMOVED / RENAMED_OLD_NAME paths
+        if let Ok(mut pending) = state.sync_tracker.pending_deleted_paths.lock() {
+            for (drive_key, paths_set) in pending.drain() {
+                let entry = candidates_by_drive.entry(drive_key).or_default();
+                for p in paths_set {
+                    entry.push(p);
+                }
+            }
+        }
+
+        // 2. Snapshot tracked paths (revealed/opened in Explorer) without clearing them permanently unless gone
+        let tracked_snapshot: Vec<String> = state
+            .sync_tracker
+            .tracked_paths
+            .lock()
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default();
+
+        for p in &tracked_snapshot {
+            let dk = extract_drive_key(p);
+            if !dk.is_empty() {
+                candidates_by_drive.entry(dk).or_default().push(p.clone());
+            }
+        }
+
+        // 3. Also spot-check top-level root children (fast, typically < 150 items per drive)
+        let cached_keys_and_roots: Vec<(String, Arc<std::sync::RwLock<ScanState>>)> = state
+            .drive_caches
+            .read()
+            .map(|m| m.iter().map(|(k, v)| (k.clone(), Arc::clone(&v.scan_state))).collect())
+            .unwrap_or_default();
+
+        for (drive_key, scan_arc) in cached_keys_and_roots {
+            if let Ok(guard) = scan_arc.read() {
+                if !guard.nodes.is_empty() && guard.root_id < guard.nodes.len() {
+                    let root_children = &guard.nodes[guard.root_id].children;
+                    if root_children.len() <= 500 {
+                        let entry = candidates_by_drive.entry(drive_key).or_default();
+                        for &cid in root_children {
+                            if cid < guard.nodes.len() && !guard.nodes[cid].path.is_empty() {
+                                entry.push(guard.nodes[cid].path.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify disk existence once per unique candidate path
+        let mut confirmed_missing: Vec<String> = Vec::new();
+        let mut seen_norm: HashSet<String> = HashSet::new();
+        for (_dk, paths) in candidates_by_drive {
+            for p in paths {
+                let norm = normalize_node_path(&p);
+                if norm.is_empty() || !seen_norm.insert(norm) {
+                    continue;
+                }
+                if !Path::new(&p).exists() {
+                    confirmed_missing.push(p);
+                }
+            }
+        }
+
+        if confirmed_missing.is_empty() {
+            return false;
+        }
+
+        // Remove confirmed-missing paths from tracked_paths so we don't re-stat forever
+        if let Ok(mut q) = state.sync_tracker.tracked_paths.lock() {
+            let missing_norm: HashSet<String> = confirmed_missing
+                .iter()
+                .map(|p| normalize_node_path(p))
+                .collect();
+            q.retain(|p| !missing_norm.contains(&normalize_node_path(p)));
+        }
+
+        apply_prune_and_emit(app, &state, &confirmed_missing)
+    })();
+
+    state
+        .sync_tracker
+        .is_reconciling
+        .store(false, Ordering::SeqCst);
+
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{ExtensionStat, FileNode};
+    use std::sync::RwLock;
+
+    fn make_test_scan_state() -> (ScanState, CategoryCache) {
+        // Tree:
+        // 0: C:\ (size 1500, files 3, dirs 2)
+        // 1: C:\Work (size 1000, files 2, dirs 1)
+        // 2: C:\Work\Sub (size 700, files 1, dirs 0)
+        // 3: C:\Work\Sub\video.mp4 (700)
+        // 4: C:\Work\notes.txt (300)
+        // 5: C:\photo.png (500)
+        let nodes = vec![
+            FileNode {
+                id: 0,
+                parent_id: None,
+                name: "C:\\".into(),
+                path: "C:\\".into(),
+                size: 1500,
+                is_dir: true,
+                file_count: 3,
+                dir_count: 2,
+                children: vec![1, 5],
+                extension: None,
+                modified: 0,
+            },
+            FileNode {
+                id: 1,
+                parent_id: Some(0),
+                name: "Work".into(),
+                path: "C:\\Work".into(),
+                size: 1000,
+                is_dir: true,
+                file_count: 2,
+                dir_count: 1,
+                children: vec![2, 4],
+                extension: None,
+                modified: 0,
+            },
+            FileNode {
+                id: 2,
+                parent_id: Some(1),
+                name: "Sub".into(),
+                path: "C:\\Work\\Sub".into(),
+                size: 700,
+                is_dir: true,
+                file_count: 1,
+                dir_count: 0,
+                children: vec![3],
+                extension: None,
+                modified: 0,
+            },
+            FileNode {
+                id: 3,
+                parent_id: Some(2),
+                name: "video.mp4".into(),
+                path: "C:\\Work\\Sub\\video.mp4".into(),
+                size: 700,
+                is_dir: false,
+                file_count: 1,
+                dir_count: 0,
+                children: vec![],
+                extension: Some("mp4".into()),
+                modified: 0,
+            },
+            FileNode {
+                id: 4,
+                parent_id: Some(1),
+                name: "notes.txt".into(),
+                path: "C:\\Work\\notes.txt".into(),
+                size: 300,
+                is_dir: false,
+                file_count: 1,
+                dir_count: 0,
+                children: vec![],
+                extension: Some("txt".into()),
+                modified: 0,
+            },
+            FileNode {
+                id: 5,
+                parent_id: Some(0),
+                name: "photo.png".into(),
+                path: "C:\\photo.png".into(),
+                size: 500,
+                is_dir: false,
+                file_count: 1,
+                dir_count: 0,
+                children: vec![],
+                extension: Some("png".into()),
+                modified: 0,
+            },
+        ];
+
+        let state = ScanState {
+            nodes,
+            root_id: 0,
+            extension_stats: vec![
+                ExtensionStat {
+                    extension: "mp4".into(),
+                    category: "Video".into(),
+                    color: "#000000".into(),
+                    total_size: 700,
+                    file_count: 1,
+                    percentage: 46.6,
+                },
+                ExtensionStat {
+                    extension: "png".into(),
+                    category: "Image".into(),
+                    color: "#000000".into(),
+                    total_size: 500,
+                    file_count: 1,
+                    percentage: 33.3,
+                },
+                ExtensionStat {
+                    extension: "txt".into(),
+                    category: "Document".into(),
+                    color: "#000000".into(),
+                    total_size: 300,
+                    file_count: 1,
+                    percentage: 20.0,
+                },
+            ],
+            total_files: 3,
+            total_dirs: 2,
+            total_bytes: 1500,
+            elapsed_ms: 10,
+            root_path: "C:\\".into(),
+        };
+
+        let cache = Arc::new(RwLock::new(HashMap::new()));
+        (state, cache)
+    }
+
+    #[test]
+    fn prune_single_file_updates_ancestors_and_extension_stats() {
+        let (mut state, cache) = make_test_scan_state();
+        let (summary, pruned) =
+            prune_paths_from_scan_state(&mut state, &cache, &["c:/work/sub/video.mp4".into()])
+                .expect("should prune video.mp4");
+
+        assert_eq!(pruned.len(), 1);
+        assert_eq!(summary.total_bytes, 800);
+        assert_eq!(summary.total_files, 2);
+        assert_eq!(summary.total_dirs, 2);
+        assert_eq!(state.nodes[2].size, 0);
+        assert_eq!(state.nodes[2].file_count, 0);
+        assert!(state.nodes[2].children.is_empty());
+        assert_eq!(state.nodes[1].size, 300);
+        assert_eq!(state.nodes[1].file_count, 1);
+        assert_eq!(state.nodes[0].size, 800);
+        assert_eq!(state.extension_stats.len(), 2);
+        assert!(!state.extension_stats.iter().any(|e| e.extension == "mp4"));
+    }
+
+    #[test]
+    fn prune_parent_and_nested_child_together_avoids_double_count() {
+        let (mut state, cache) = make_test_scan_state();
+        let (summary, pruned) = prune_paths_from_scan_state(
+            &mut state,
+            &cache,
+            &["C:\\Work".into(), "C:\\Work\\Sub\\video.mp4".into()],
+        )
+        .expect("should prune C:\\Work once");
+
+        assert_eq!(pruned, vec!["C:\\Work"]);
+        assert_eq!(summary.total_bytes, 500);
+        assert_eq!(summary.total_files, 1);
+        assert_eq!(summary.total_dirs, 0);
+        assert_eq!(state.nodes[0].children, vec![5]);
+        assert_eq!(state.extension_stats.len(), 1);
+        assert_eq!(state.extension_stats[0].extension, "png");
+    }
+}

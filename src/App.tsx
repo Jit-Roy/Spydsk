@@ -43,7 +43,7 @@ import {
   AppSettings,
   DEFAULT_SETTINGS,
 } from './types';
-import { formatBytes, setGlobalUnitFormat, handleHorizontalToolbarWheel } from './utils';
+import { formatBytes, setGlobalUnitFormat, handleHorizontalToolbarWheel, isEditableEventTarget } from './utils';
 import './App.css';
 
 export const App: React.FC = () => {
@@ -322,6 +322,15 @@ export const App: React.FC = () => {
     }
   }, [isScanning, selectedPath, activeMode, settings.skipJunctions, settings.minFileSizeKb, settings.protectedPaths, browserRetentionDays, runBrowserCacheScan]);
 
+  const refreshDrives = useCallback(async () => {
+    try {
+      const detectedDrives: DriveInfo[] = await invoke('get_drives');
+      setDrives(detectedDrives);
+    } catch (err) {
+      console.error('Failed to refresh drives', err);
+    }
+  }, []);
+
   // Load drives on mount (runs strictly once)
   useEffect(() => {
     // Reveal the initially-hidden window right after React commits the first dark frame.
@@ -351,11 +360,34 @@ export const App: React.FC = () => {
       }
     });
 
+    const unlistenDrives = listen('drives-updated', () => {
+      refreshDrives();
+    });
+
+    const unlistenTreeUpdated = listen<{
+      drive_key: string;
+      summary: ScanSummary;
+    }>('scan-tree-updated', (event) => {
+      const { drive_key, summary: nextSummary } = event.payload;
+      if (driveCacheRef.current[drive_key]) {
+        driveCacheRef.current[drive_key] = {
+          ...driveCacheRef.current[drive_key],
+          summary: nextSummary,
+        };
+      }
+      if (normalizeDriveKey(selectedPathRef.current) === drive_key) {
+        setSummary(nextSummary);
+      }
+      refreshDrives();
+    });
+
     return () => {
       window.clearTimeout(revealTimer);
       unlistenProgress.then((unlisten) => unlisten());
+      unlistenDrives.then((unlisten) => unlisten());
+      unlistenTreeUpdated.then((unlisten) => unlisten());
     };
-  }, []);
+  }, [refreshDrives]);
 
   // Expand/collapse category to view child files/subfolders
   const toggleExpandCategory = async (key: string, path: string, deepCategoryId?: string) => {
@@ -478,6 +510,7 @@ export const App: React.FC = () => {
       setCategoryChildren({});
       setSelectedChildPaths({});
       setExcludedChildPaths({});
+      await refreshDrives();
     } catch (err) {
       console.error('Purge error:', err);
     } finally {
@@ -543,6 +576,7 @@ export const App: React.FC = () => {
       setCategoryChildren({});
       setSelectedChildPaths({});
       setExcludedChildPaths({});
+      await refreshDrives();
     } catch (err) {
       console.error('Deep clean purge error:', err);
     } finally {
@@ -604,6 +638,7 @@ export const App: React.FC = () => {
       setCategoryChildren({});
       setSelectedChildPaths({});
       setExcludedChildPaths({});
+      await refreshDrives();
     } catch (err) {
       console.error('Dev purge error:', err);
     } finally {
@@ -629,6 +664,7 @@ export const App: React.FC = () => {
       const refreshed: DuplicateFinderResult = await invoke('duplicate_scan', { drive: selectedPath });
       setDuplicateResult(refreshed);
       setSelectedDuplicateFiles({});
+      await refreshDrives();
     } catch (err) {
       console.error('Duplicate purge error:', err);
     } finally {
@@ -639,7 +675,7 @@ export const App: React.FC = () => {
   // Global keyboard shortcuts (Enter to scan)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.target as HTMLElement)?.tagName === 'INPUT') return;
+      if (isEditableEventTarget(e.target)) return;
 
       if (e.key === 'Enter' && !isScanning) {
         if (activeMode === 'explorer' && summary === null) {
@@ -895,6 +931,7 @@ export const App: React.FC = () => {
         const updated: SpaceSaverResult = await invoke('space_saver_scan', { drive: selectedPath });
         setSpaceSaverResult(updated);
         setSelectedSpaceSaverItems({});
+        await refreshDrives();
       }
     } catch (err) {
       console.error('Compression error:', err);
@@ -960,6 +997,7 @@ export const App: React.FC = () => {
           : '';
       setBrowserPurgeMsg(`Freed ${freedTxt} (${res.removed_files.toLocaleString()} files)${lockedTxt}`);
       await runBrowserCacheScan(browserRetentionDays);
+      await refreshDrives();
     } catch (err) {
       console.error('Browser cache purge error:', err);
       setBrowserPurgeMsg('Failed to purge selected browser caches.');
@@ -986,6 +1024,7 @@ export const App: React.FC = () => {
           : '';
       setBrowserPurgeMsg(`Cleared ${freedTxt} across selected site origins${lockedTxt}`);
       await runBrowserCacheScan(browserRetentionDays);
+      await refreshDrives();
     } catch (err) {
       console.error('Browser origin purge error:', err);
       setBrowserPurgeMsg('Failed to clear selected site origins.');
@@ -1004,6 +1043,7 @@ export const App: React.FC = () => {
       });
       setBrowserPurgeMsg(msg);
       await runBrowserCacheScan(browserRetentionDays);
+      await refreshDrives();
     } catch (err) {
       console.error('Browser cache compress error:', err);
       setBrowserPurgeMsg('Failed to apply NTFS compression.');
