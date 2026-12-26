@@ -455,27 +455,72 @@ fn parse_indexeddb_origin_name(folder_name: &str) -> String {
     trimmed.to_string()
 }
 
+#[cfg(windows)]
+fn find_process_pids(exe_name: &str) -> Vec<u32> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+        return Vec::new();
+    }
+
+    let target_lower = exe_name.to_ascii_lowercase();
+    let mut pids = Vec::new();
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+    if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
+        loop {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name = OsString::from_wide(&entry.szExeFile[..len])
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            if name == target_lower {
+                pids.push(entry.th32ProcessID);
+            }
+            if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+
+    unsafe {
+        CloseHandle(snap);
+    }
+    pids
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn enum_windows_close_proc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::BOOL {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
+    };
+    let target_pids = &*(lparam as *const HashSet<u32>);
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid != 0 && target_pids.contains(&pid) {
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    }
+    1
+}
+
 pub fn count_running_processes(exe_name: &str) -> usize {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-        let filter = format!("IMAGENAME eq {}", exe_name);
-        let output = std::process::Command::new("tasklist")
-            .args(["/FI", &filter, "/FO", "CSV", "/NH"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-
-        let Ok(out) = output else {
-            return 0;
-        };
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let target_prefix = format!("\"{}\"", exe_name.to_ascii_lowercase());
-        stdout
-            .lines()
-            .filter(|line| line.trim().to_ascii_lowercase().starts_with(&target_prefix))
-            .count()
+        find_process_pids(exe_name).len()
     }
     #[cfg(not(windows))]
     {
@@ -1391,8 +1436,7 @@ pub async fn close_browser_gracefully(browser_id: String) -> Result<BrowserProce
     tauri::async_runtime::spawn_blocking(move || {
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            use windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows;
 
             let Some(exe_name) = CHROMIUM_BROWSERS
                 .iter()
@@ -1402,8 +1446,8 @@ pub async fn close_browser_gracefully(browser_id: String) -> Result<BrowserProce
                 return Err(format!("Unsupported browser identifier: {}", browser_id));
             };
 
-            let before = count_running_processes(exe_name);
-            if before == 0 {
+            let pids: HashSet<u32> = find_process_pids(exe_name).into_iter().collect();
+            if pids.is_empty() {
                 return Ok(BrowserProcessActionResult {
                     closed: true,
                     remaining_processes: 0,
@@ -1411,11 +1455,13 @@ pub async fn close_browser_gracefully(browser_id: String) -> Result<BrowserProce
                 });
             }
 
-            // Send graceful WM_CLOSE (no /F) so browser can save open tabs & session cleanly
-            let _ = std::process::Command::new("taskkill")
-                .args(["/IM", exe_name])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
+            // Send graceful WM_CLOSE directly via Win32 EnumWindows + PostMessageW
+            unsafe {
+                EnumWindows(
+                    Some(enum_windows_close_proc),
+                    &pids as *const HashSet<u32> as windows_sys::Win32::Foundation::LPARAM,
+                );
+            }
 
             for _ in 0..6 {
                 std::thread::sleep(std::time::Duration::from_millis(400));

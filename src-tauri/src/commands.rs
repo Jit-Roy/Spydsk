@@ -2368,6 +2368,81 @@ pub async fn space_saver_scan(drive: String) -> Result<crate::models::SpaceSaver
     .map_err(|e| format!("Space saver scan failed: {}", e))?
 }
 
+fn add_dir_to_zip<W: std::io::Write + std::io::Seek>(
+    writer: &mut zip::ZipWriter<W>,
+    base_prefix: &str,
+    dir: &std::path::Path,
+    options: zip::write::SimpleFileOptions,
+) -> Result<(), String> {
+    writer
+        .add_directory(format!("{}/", base_prefix), options)
+        .map_err(|e| e.to_string())?;
+
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let ep = entry.path();
+        if is_reparse_or_symlink(&ep) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let entry_name = format!("{}/{}", base_prefix, name);
+        let Ok(meta) = std::fs::symlink_metadata(&ep) else {
+            continue;
+        };
+        if meta.is_dir() {
+            add_dir_to_zip(writer, &entry_name, &ep, options)?;
+        } else if meta.is_file() {
+            writer
+                .start_file(&entry_name, options)
+                .map_err(|e| e.to_string())?;
+            let mut src_file = std::fs::File::open(&ep).map_err(|e| e.to_string())?;
+            std::io::copy(&mut src_file, writer).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn create_zip_archive(src: &std::path::Path, zip_dest: &std::path::Path) -> Result<(), String> {
+    let out_file = std::fs::File::create(zip_dest).map_err(|e| e.to_string())?;
+    let buf = std::io::BufWriter::new(out_file);
+    let mut writer = zip::ZipWriter::new(buf);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .large_file(true);
+
+    let root_name = src
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("archive");
+
+    let write_res = if src.is_dir() {
+        add_dir_to_zip(&mut writer, root_name, src, options)
+    } else {
+        writer
+            .start_file(root_name, options)
+            .map_err(|e| e.to_string())
+            .and_then(|_| {
+                let mut src_file = std::fs::File::open(src).map_err(|e| e.to_string())?;
+                std::io::copy(&mut src_file, &mut writer)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            })
+    };
+
+    if let Err(err) = write_res {
+        drop(writer);
+        let _ = std::fs::remove_file(zip_dest);
+        return Err(err);
+    }
+
+    if let Err(err) = writer.finish() {
+        let _ = std::fs::remove_file(zip_dest);
+        return Err(err.to_string());
+    }
+
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn space_saver_compress(
     app: AppHandle,
@@ -2419,38 +2494,7 @@ pub async fn space_saver_compress(
                     }
 
                     let zip_str = zip_dest.to_string_lossy().to_string();
-                    let name_str = p.file_name().and_then(|s| s.to_str()).unwrap_or(path_str);
-
-                    let mut success = false;
-                    let tar_result = std::process::Command::new("tar.exe")
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .args(["-a", "-c", "-f", &zip_str, name_str])
-                        .current_dir(parent)
-                        .status();
-
-                    if let Ok(st) = tar_result {
-                        if st.success() && zip_dest.exists() {
-                            success = true;
-                        }
-                    }
-
-                    if !success {
-                        let script = format!(
-                            "Compress-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
-                            path_str.replace('\'', "''"),
-                            zip_str.replace('\'', "''")
-                        );
-                        let ps_result = std::process::Command::new("powershell")
-                            .creation_flags(CREATE_NO_WINDOW)
-                            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-                            .status();
-
-                        if let Ok(st) = ps_result {
-                            if st.success() && zip_dest.exists() {
-                                success = true;
-                            }
-                        }
-                    }
+                    let success = create_zip_archive(p, &zip_dest).is_ok() && zip_dest.exists();
 
                     if success {
                         let zip_len = zip_dest.metadata().map(|m| m.len()).unwrap_or(0);
@@ -2721,6 +2765,31 @@ mod tests {
         let next_file = resolve_unique_copy_path(&file_dest, std::ffi::OsStr::new("doc.pdf"), false);
         assert_eq!(next_file.file_name().unwrap().to_str().unwrap(), "doc - Copy.pdf");
 
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn create_zip_archive_bundles_folder_pure_rust() {
+        let temp = std::env::temp_dir().join(format!("spydsk_zip_test_{}", std::process::id()));
+        let folder = temp.join("v1.2.3");
+        let sub = folder.join("nested");
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("data.txt"), b"hello spydsk zip world").unwrap();
+
+        let out_zip = temp.join("v1.2.3.zip");
+        create_zip_archive(&folder, &out_zip).expect("create_zip_archive should succeed");
+        assert!(out_zip.exists());
+
+        let file = std::fs::File::open(&out_zip).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut entry = archive.by_name("v1.2.3/nested/data.txt").unwrap();
+        let mut content = String::new();
+        std::io::Read::read_to_string(&mut entry, &mut content).unwrap();
+        assert_eq!(content, "hello spydsk zip world");
+
+        drop(entry);
+        drop(archive);
         let _ = std::fs::remove_dir_all(&temp);
     }
 }
