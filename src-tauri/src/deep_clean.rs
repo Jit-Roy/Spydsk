@@ -40,6 +40,50 @@ struct FixedCategorySpec {
     thumbcache_only: bool,
 }
 
+fn is_reparse_or_symlink(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        return (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+fn empty_recycle_bin_drive(drive_letter: char) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::{
+            SHEmptyRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND,
+        };
+        let root = format!("{}:\\", drive_letter);
+        let wide: Vec<u16> = std::ffi::OsStr::new(&root)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let hr = unsafe {
+            SHEmptyRecycleBinW(
+                std::ptr::null_mut(),
+                wide.as_ptr(),
+                SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND,
+            )
+        };
+        hr == 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = drive_letter;
+        false
+    }
+}
+
 fn normalize_path_lower(p: &str) -> String {
     p.trim().replace('/', "\\").trim_end_matches('\\').to_lowercase()
 }
@@ -219,6 +263,9 @@ fn collect_direct_children(
     if let Ok(entries) = std::fs::read_dir(root) {
         for entry in entries.flatten() {
             let entry_path = entry.path();
+            if is_reparse_or_symlink(&entry_path) {
+                continue;
+            }
             let name = entry.file_name().to_string_lossy().to_string();
             if thumbcache_only {
                 let lower = name.to_lowercase();
@@ -226,7 +273,7 @@ fn collect_direct_children(
                     continue;
                 }
             }
-            if let Ok(em) = entry.metadata() {
+            if let Ok(em) = std::fs::symlink_metadata(&entry_path) {
                 if em.is_dir() {
                     let (sz, cnt) = fast_scan_entry(&entry_path, max_sub_depth, 0);
                     if sz > 0 || cnt > 0 {
@@ -575,7 +622,12 @@ fn sweep_dir_parallel(
             }
 
             if is_c_drive && depth == 0 {
-                if name_lower == "windows" || name_lower == "programdata" || name_lower == "recovery" {
+                if name_lower == "windows"
+                    || name_lower == "programdata"
+                    || name_lower == "recovery"
+                    || name_lower == "program files"
+                    || name_lower == "program files (x86)"
+                {
                     continue;
                 }
             }
@@ -1115,7 +1167,7 @@ pub fn purge_deep_clean_categories<F>(
     category_ids: Vec<String>,
     deep_cache: &DeepCleanCache,
     purge_dir_contents_fn: F,
-) -> (u64, usize)
+) -> (u64, usize, Vec<String>)
 where
     F: Fn(&Path) -> (u64, usize),
 {
@@ -1123,6 +1175,7 @@ where
     let drive_key = format!("{}:\\", drive_letter).to_lowercase();
     let mut total_freed = 0u64;
     let mut total_removed = 0usize;
+    let mut purged_paths = Vec::new();
 
     let cached_targets: HashMap<String, Vec<PathBuf>> = deep_cache
         .read()
@@ -1151,23 +1204,52 @@ where
         }]
     };
 
-    for cat_id in category_ids {
-        if let Some(targets) = cached_targets.get(&cat_id) {
+    for cat_id in &category_ids {
+        if cat_id == "recycle_bin" {
+            let bin_path = PathBuf::from(format!("{}:\\$Recycle.Bin", drive_letter));
+            let (est_sz, est_cnt) = if bin_path.exists() {
+                fast_scan_entry(&bin_path, 5, 0)
+            } else {
+                (0, 0)
+            };
+            if est_cnt > 0 && empty_recycle_bin_drive(drive_letter) {
+                total_freed += est_sz;
+                total_removed += est_cnt;
+                purged_paths.push(bin_path.to_string_lossy().to_string());
+            }
+            continue;
+        }
+
+        if let Some(targets) = cached_targets.get(cat_id) {
             if !targets.is_empty() {
                 for target in targets {
-                    if !target.exists() {
+                    let Ok(meta) = std::fs::symlink_metadata(target) else {
+                        continue;
+                    };
+                    let t_str = target.to_string_lossy().to_string();
+                    if is_reparse_or_symlink(target) {
+                        // Never follow a junction or symlink target during purge
+                        if meta.is_dir() {
+                            let _ = std::fs::remove_dir(target);
+                        } else {
+                            let _ = std::fs::remove_file(target);
+                        }
                         continue;
                     }
-                    if target.is_dir() {
+                    if meta.is_dir() {
                         let (f, c) = purge_dir_contents_fn(target);
-                        let _ = std::fs::remove_dir_all(target);
+                        let _ = std::fs::remove_dir(target);
                         total_freed += f;
                         total_removed += c;
-                    } else if let Ok(meta) = target.metadata() {
+                        if c > 0 || !target.exists() {
+                            purged_paths.push(t_str);
+                        }
+                    } else if meta.is_file() {
                         let len = meta.len();
                         if std::fs::remove_file(target).is_ok() {
                             total_freed += len;
                             total_removed += 1;
+                            purged_paths.push(t_str);
                         }
                     }
                 }
@@ -1177,40 +1259,61 @@ where
 
         if let Some(spec) = fixed_specs.iter().find(|s| s.id == cat_id.as_str()) {
             for p in &spec.paths {
-                if !p.exists() {
+                let Ok(meta) = std::fs::symlink_metadata(p) else {
+                    continue;
+                };
+                if is_reparse_or_symlink(p) {
                     continue;
                 }
+                let p_str = p.to_string_lossy().to_string();
                 if spec.thumbcache_only {
                     if let Ok(entries) = std::fs::read_dir(p) {
                         for entry in entries.flatten() {
+                            let ep = entry.path();
+                            if is_reparse_or_symlink(&ep) {
+                                continue;
+                            }
                             let lower = entry.file_name().to_string_lossy().to_lowercase();
                             if lower.starts_with("thumbcache_") && lower.ends_with(".db") {
-                                if let Ok(meta) = entry.metadata() {
-                                    let len = meta.len();
-                                    if std::fs::remove_file(entry.path()).is_ok() {
-                                        total_freed += len;
-                                        total_removed += 1;
+                                if let Ok(em) = std::fs::symlink_metadata(&ep) {
+                                    if em.is_file() {
+                                        let len = em.len();
+                                        if std::fs::remove_file(&ep).is_ok() {
+                                            total_freed += len;
+                                            total_removed += 1;
+                                            purged_paths.push(ep.to_string_lossy().to_string());
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                } else if p.is_file() {
-                    if let Ok(meta) = p.metadata() {
-                        let len = meta.len();
-                        if std::fs::remove_file(p).is_ok() {
-                            total_freed += len;
-                            total_removed += 1;
-                        }
+                } else if meta.is_file() {
+                    let len = meta.len();
+                    if std::fs::remove_file(p).is_ok() {
+                        total_freed += len;
+                        total_removed += 1;
+                        purged_paths.push(p_str);
                     }
-                } else {
+                } else if meta.is_dir() {
                     let (f, c) = purge_dir_contents_fn(p);
                     total_freed += f;
                     total_removed += c;
+                    if c > 0 {
+                        purged_paths.push(p_str);
+                    }
                 }
             }
         }
     }
 
-    (total_freed, total_removed)
+    if let Ok(mut guard) = deep_cache.write() {
+        if let Some(drive_map) = guard.get_mut(&drive_key) {
+            for cat_id in &category_ids {
+                drive_map.remove(cat_id);
+            }
+        }
+    }
+
+    (total_freed, total_removed, purged_paths)
 }

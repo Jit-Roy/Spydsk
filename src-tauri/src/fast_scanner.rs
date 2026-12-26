@@ -190,6 +190,7 @@ pub fn perform_scan<R: tauri::Runtime>(
     options: Option<ScanOptions>,
 ) -> Result<ScanState, String> {
     let start_time = Instant::now();
+    let target_path = target_path.trim().replace('/', "\\");
     let root_path_buf = PathBuf::from(&target_path);
 
     if !root_path_buf.exists() {
@@ -202,7 +203,13 @@ pub fn perform_scan<R: tauri::Runtime>(
             .and_then(|o| o.protected_paths.as_ref())
             .map(|list| {
                 list.iter()
-                    .map(|p| p.trim().to_lowercase().trim_end_matches('\\').to_string())
+                    .map(|p| {
+                        p.trim()
+                            .replace('/', "\\")
+                            .to_lowercase()
+                            .trim_end_matches('\\')
+                            .to_string()
+                    })
                     .filter(|p| !p.is_empty())
                     .collect()
             })
@@ -339,17 +346,11 @@ pub fn perform_scan<R: tauri::Runtime>(
                                             let lower_path = entry_full_path.to_lowercase();
                                             let entry_lower = entry_name.to_lowercase();
                                             prot_paths.iter().any(|p| {
-                                                if lower_path == *p || lower_path.starts_with(&format!("{}\\", p)) {
-                                                    return true;
+                                                if p.contains('\\') {
+                                                    lower_path == *p || lower_path.starts_with(&format!("{}\\", p))
+                                                } else {
+                                                    entry_lower == *p
                                                 }
-                                                if entry_lower == *p {
-                                                    return true;
-                                                }
-                                                let leaf = p.rsplit('\\').next().unwrap_or(p);
-                                                if entry_lower == leaf {
-                                                    return true;
-                                                }
-                                                false
                                             })
                                         } else {
                                             false

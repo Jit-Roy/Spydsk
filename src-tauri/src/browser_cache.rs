@@ -1052,7 +1052,15 @@ pub async fn browser_cache_scan(retention_days: Option<u32>) -> Result<BrowserCa
 }
 
 fn is_allowed_chromium_cleanup_path(path: &Path) -> bool {
-    let norm = path.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
+    if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return false;
+    }
+    let norm = path
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_string();
     let local_app = local_appdata_dir()
         .to_string_lossy()
         .to_ascii_lowercase()
@@ -1210,37 +1218,41 @@ fn purge_dir_contents_safe(
 }
 
 fn purge_single_target_path(path: &Path, cutoff_ft: Option<u64>, remove_root_dir: bool) -> PurgeStats {
-    if !path.exists() || !is_allowed_chromium_cleanup_path(path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return PurgeStats::default();
+    };
+    if meta.file_type().is_symlink() || !is_allowed_chromium_cleanup_path(path) {
         return PurgeStats::default();
     }
 
-    let norm = path.to_string_lossy().to_ascii_lowercase();
+    let norm = path
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_string();
     let skip_meta = norm.ends_with("component_crx_cache");
 
-    if path.is_dir() {
+    if meta.is_dir() {
         let stats = purge_dir_contents_safe(path, cutoff_ft, skip_meta, true);
         if remove_root_dir {
             let _ = std::fs::remove_dir(path);
         }
         stats
-    } else if let Ok(meta) = path.metadata() {
-        if file_matches_cutoff(&meta, cutoff_ft) {
-            let sz = meta.len();
-            if std::fs::remove_file(path).is_ok() {
-                PurgeStats {
-                    freed_bytes: sz,
-                    removed_files: 1,
-                    ..Default::default()
-                }
-            } else {
-                PurgeStats {
-                    skipped_locked_files: 1,
-                    skipped_locked_bytes: sz,
-                    ..Default::default()
-                }
+    } else if file_matches_cutoff(&meta, cutoff_ft) {
+        let sz = meta.len();
+        if std::fs::remove_file(path).is_ok() {
+            PurgeStats {
+                freed_bytes: sz,
+                removed_files: 1,
+                ..Default::default()
             }
         } else {
-            PurgeStats::default()
+            PurgeStats {
+                skipped_locked_files: 1,
+                skipped_locked_bytes: sz,
+                ..Default::default()
+            }
         }
     } else {
         PurgeStats::default()
@@ -1249,17 +1261,24 @@ fn purge_single_target_path(path: &Path, cutoff_ft: Option<u64>, remove_root_dir
 
 #[tauri::command]
 pub async fn browser_cache_purge(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, crate::commands::AppState>,
     paths: Vec<String>,
     retention_days: Option<u32>,
     remove_origin_dirs: Option<bool>,
 ) -> Result<BrowserCachePurgeResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    let unique_paths: Vec<String> = paths
+        .into_iter()
+        .collect::<HashSet<String>>()
+        .into_iter()
+        .collect();
+    let paths_for_task = unique_paths.clone();
+
+    let res = tauri::async_runtime::spawn_blocking(move || {
         let cutoff_ft = retention_cutoff_filetime(retention_days.unwrap_or(0));
         let remove_root = remove_origin_dirs.unwrap_or(false);
 
-        // Deduplicate paths so overlapping selections are never double-counted
-        let unique_paths: HashSet<String> = paths.into_iter().collect();
-        let total_stats: PurgeStats = unique_paths
+        let total_stats: PurgeStats = paths_for_task
             .into_par_iter()
             .map(|p_str| purge_single_target_path(Path::new(&p_str), cutoff_ft, remove_root))
             .reduce(PurgeStats::default, |mut acc, s| {
@@ -1284,7 +1303,7 @@ pub async fn browser_cache_purge(
             )
         };
 
-        Ok(BrowserCachePurgeResult {
+        Ok::<BrowserCachePurgeResult, String>(BrowserCachePurgeResult {
             freed_bytes: total_stats.freed_bytes,
             removed_files: total_stats.removed_files,
             skipped_locked_files: total_stats.skipped_locked_files,
@@ -1294,7 +1313,13 @@ pub async fn browser_cache_purge(
         })
     })
     .await
-    .map_err(|e| format!("Browser cache purge failed: {}", e))?
+    .map_err(|e| format!("Browser cache purge failed: {}", e))??;
+
+    if res.removed_files > 0 {
+        crate::tree_sync::apply_tree_changes_and_emit(&app, &state, &unique_paths, &[]);
+    }
+
+    Ok(res)
 }
 
 #[tauri::command]
@@ -1310,36 +1335,25 @@ pub async fn browser_cache_compress(paths: Vec<String>) -> Result<(usize, u64, S
 
             for p_str in paths {
                 let p = Path::new(&p_str);
-                if !p.exists() {
+                let Ok(meta) = std::fs::symlink_metadata(p) else {
                     continue;
-                }
-                let norm = p_str.to_ascii_lowercase().replace('/', "\\");
-                let local_app = local_appdata_dir()
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    .replace('/', "\\");
-                if !norm.starts_with(&local_app) {
+                };
+                if meta.file_type().is_symlink() || !is_allowed_chromium_cleanup_path(p) {
                     continue;
                 }
 
-                let m = if p.is_dir() {
+                let m = if meta.is_dir() {
                     scan_dir_with_retention(p, None, false)
                 } else {
                     scan_file_with_retention(p, None)
                 };
 
-                let target_arg = if p.is_dir() {
-                    format!("{}\\*", p_str)
-                } else {
-                    p_str.clone()
-                };
-
                 let mut cmd = std::process::Command::new("compact.exe");
                 cmd.creation_flags(CREATE_NO_WINDOW);
-                if p.is_dir() {
-                    cmd.args(["/C", "/S", "/I", "/EXE:LZX", &target_arg]);
+                if meta.is_dir() {
+                    cmd.current_dir(p).args(["/C", "/S", "/I", "/EXE:LZX", "*"]);
                 } else {
-                    cmd.args(["/C", "/EXE:LZX", &target_arg]);
+                    cmd.args(["/C", "/EXE:LZX", &p_str]);
                 }
 
                 if let Ok(st) = cmd.status() {
@@ -1380,11 +1394,13 @@ pub async fn close_browser_gracefully(browser_id: String) -> Result<BrowserProce
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-            let exe_name = CHROMIUM_BROWSERS
+            let Some(exe_name) = CHROMIUM_BROWSERS
                 .iter()
                 .find(|b| b.id == browser_id)
                 .map(|b| b.exe_name)
-                .unwrap_or("chrome.exe");
+            else {
+                return Err(format!("Unsupported browser identifier: {}", browser_id));
+            };
 
             let before = count_running_processes(exe_name);
             if before == 0 {

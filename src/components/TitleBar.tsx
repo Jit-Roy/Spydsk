@@ -9,12 +9,14 @@ export const TitleBar: React.FC = () => {
   const [isDraggable, setIsDraggable] = useState(true);
 
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     const initTitleBar = async () => {
       try {
         const persisted = await invoke<{ draggable: boolean; maximized: boolean }>(
           'get_window_state_info'
         );
+        if (disposed) return;
         setIsDraggable(persisted.draggable);
         setIsMaximized(persisted.maximized);
       } catch {
@@ -22,16 +24,26 @@ export const TitleBar: React.FC = () => {
       }
       try {
         const appWindow = getCurrentWindow();
-        setIsMaximized(await appWindow.isMaximized());
-        unlisten = await appWindow.onResized(async () => {
-          setIsMaximized(await appWindow.isMaximized());
+        const currentMax = await appWindow.isMaximized();
+        if (disposed) return;
+        setIsMaximized(currentMax);
+        const fn = await appWindow.onResized(async () => {
+          if (!disposed) {
+            setIsMaximized(await appWindow.isMaximized());
+          }
         });
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
       } catch (err) {
         console.error('Failed to listen to window resize:', err);
       }
     };
     initTitleBar();
     return () => {
+      disposed = true;
       if (unlisten) unlisten();
     };
   }, []);

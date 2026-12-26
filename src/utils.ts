@@ -5,7 +5,7 @@ export function setGlobalUnitFormat(format: 'adaptive' | 'iec') {
 }
 
 export function formatBytes(bytes: number, format?: 'adaptive' | 'iec'): string {
-  if (bytes === 0) return '0 B';
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
   const unit = format || currentUnitFormat;
   if (unit === 'iec') {
     const k = 1024;
@@ -64,4 +64,25 @@ export function isEditableEventTarget(target: EventTarget | null): boolean {
     tag === 'SELECT' ||
     el.isContentEditable
   );
+}
+
+export function isPathProtectedByRules(
+  itemPath: string,
+  itemName: string | undefined,
+  protectedPaths: string[] | undefined
+): boolean {
+  if (!protectedPaths || protectedPaths.length === 0) return false;
+  const norm = (itemPath || '').trim().toLowerCase().replace(/\//g, '\\').replace(/\\+$/, '');
+  const normName = (itemName || norm.substring(norm.lastIndexOf('\\') + 1)).toLowerCase().trim();
+  const segments = norm.split('\\');
+
+  return protectedPaths.some((raw) => {
+    const pNorm = raw.trim().toLowerCase().replace(/\//g, '\\').replace(/\\+$/, '');
+    if (!pNorm) return false;
+    // Full/relative paths with separators match exact prefix only; bare names match folder/file names
+    if (pNorm.includes('\\') || pNorm.includes(':')) {
+      return norm === pNorm || norm.startsWith(pNorm + '\\');
+    }
+    return normName === pNorm || segments.includes(pNorm);
+  });
 }

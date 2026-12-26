@@ -363,7 +363,11 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
         WindowEvent::Focused(false) | WindowEvent::CloseRequested { .. } => {
             capture_and_persist_window(window, true);
         }
-        WindowEvent::Destroyed => {}
+        WindowEvent::Destroyed => {
+            let app = window.app_handle();
+            let app_state = app.state::<crate::commands::AppState>();
+            crate::tree_sync::stop_all_drive_watchers(&app_state.sync_tracker);
+        }
         _ => {}
     }
 }

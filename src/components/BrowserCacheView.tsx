@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
   Globe,
@@ -33,6 +33,7 @@ interface BrowserCacheViewProps {
   onSetTargetIds: (ids: string[], selected: boolean) => void;
   selectedOriginPaths: { [path: string]: boolean };
   onToggleOrigin: (path: string) => void;
+  onClearOrigins: () => void;
   isPurging: boolean;
   isCompressing: boolean;
   closingBrowserId: string | null;
@@ -56,6 +57,7 @@ export const BrowserCacheView: React.FC<BrowserCacheViewProps> = ({
   onSetTargetIds,
   selectedOriginPaths,
   onToggleOrigin,
+  onClearOrigins,
   isPurging,
   isCompressing,
   closingBrowserId,
@@ -75,6 +77,8 @@ export const BrowserCacheView: React.FC<BrowserCacheViewProps> = ({
   const [expandedTargets, setExpandedTargets] = useState<{ [id: string]: boolean }>({});
   const [targetChildren, setTargetChildren] = useState<{ [id: string]: CategoryChildItem[] }>({});
   const [loadingTargets, setLoadingTargets] = useState<{ [id: string]: boolean }>({});
+  const latestResultRef = useRef(result);
+  latestResultRef.current = result;
 
   useEffect(() => {
     setExpandedTargets({});
@@ -86,6 +90,7 @@ export const BrowserCacheView: React.FC<BrowserCacheViewProps> = ({
     const nextState = !expandedTargets[target.id];
     setExpandedTargets((prev) => ({ ...prev, [target.id]: nextState }));
     if (nextState && !targetChildren[target.id] && target.paths.length > 0) {
+      const resultSnapshot = latestResultRef.current;
       setLoadingTargets((prev) => ({ ...prev, [target.id]: true }));
       try {
         const batches = await Promise.all(
@@ -93,13 +98,16 @@ export const BrowserCacheView: React.FC<BrowserCacheViewProps> = ({
             invoke<CategoryChildItem[]>('list_category_children', { path: p }).catch(() => [])
           )
         );
+        if (latestResultRef.current !== resultSnapshot) return;
         const merged = batches
           .flat()
           .sort((a, b) => b.size_bytes - a.size_bytes)
           .slice(0, 60);
         setTargetChildren((prev) => ({ ...prev, [target.id]: merged }));
       } finally {
-        setLoadingTargets((prev) => ({ ...prev, [target.id]: false }));
+        if (latestResultRef.current === resultSnapshot) {
+          setLoadingTargets((prev) => ({ ...prev, [target.id]: false }));
+        }
       }
     }
   };
@@ -338,7 +346,7 @@ export const BrowserCacheView: React.FC<BrowserCacheViewProps> = ({
             <button
               type="button"
               className="browser-inline-lzx-btn"
-              disabled={isCompressing}
+              disabled={isCompressing || isPurging || isScanning}
               title="Compress folder in-place using Windows NTFS LZX without deleting"
               onClick={(e) => {
                 e.stopPropagation();
@@ -410,7 +418,7 @@ export const BrowserCacheView: React.FC<BrowserCacheViewProps> = ({
                   <button
                     key={opt.days}
                     type="button"
-                    disabled={isScanning || isPurging}
+                    disabled={isScanning || isPurging || isCompressing}
                     className={`saver-mode-pill ${retentionDays === opt.days ? 'active' : ''}`}
                     onClick={() => onChangeRetentionDays(opt.days)}
                   >
@@ -557,11 +565,16 @@ export const BrowserCacheView: React.FC<BrowserCacheViewProps> = ({
               </div>
             )}
 
-            {!isOriginsStage && targetMetrics.selectedCount > 0 && (
+            {((!isOriginsStage && targetMetrics.selectedCount > 0) ||
+              (isOriginsStage && originMetrics.selectedCount > 0)) && (
               <button
                 type="button"
                 className="browser-subtle-btn"
-                onClick={() => onSetTargetIds(Object.keys(selectedTargetIds), false)}
+                onClick={() =>
+                  isOriginsStage
+                    ? onClearOrigins()
+                    : onSetTargetIds(Object.keys(selectedTargetIds), false)
+                }
               >
                 Clear
               </button>
@@ -570,7 +583,7 @@ export const BrowserCacheView: React.FC<BrowserCacheViewProps> = ({
             <button
               type="button"
               className="browser-subtle-btn browser-rescan-btn"
-              disabled={isScanning}
+              disabled={isScanning || isPurging || isCompressing}
               onClick={onStartScan}
               title="Rescan browser caches"
             >

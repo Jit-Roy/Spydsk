@@ -102,27 +102,27 @@ fn layout_children(
         // Find how many items fit in the current row with optimal aspect ratio
         let mut row_count = 1;
         let mut row_size = nodes[remaining_children[0]].size;
+        let span = if is_horizontal { curr_w } else { curr_h };
+        let mut row_sizes = Vec::with_capacity(remaining_children.len().min(64));
+        row_sizes.push(row_size);
         let mut best_ratio = worst_aspect_ratio(
-            &[nodes[remaining_children[0]].size],
+            &row_sizes,
             row_size,
             side_len,
-            if is_horizontal { curr_w } else { curr_h },
+            span,
             remaining_size,
         );
 
         for i in 1..remaining_children.len() {
             let next_size = nodes[remaining_children[i]].size;
             let candidate_row_size = row_size + next_size;
-            let candidate_sizes: Vec<u64> = remaining_children[0..=i]
-                .iter()
-                .map(|&idx| nodes[idx].size)
-                .collect();
+            row_sizes.push(next_size);
 
             let ratio = worst_aspect_ratio(
-                &candidate_sizes,
+                &row_sizes,
                 candidate_row_size,
                 side_len,
-                if is_horizontal { curr_w } else { curr_h },
+                span,
                 remaining_size,
             );
 

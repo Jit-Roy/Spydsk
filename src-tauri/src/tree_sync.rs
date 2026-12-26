@@ -427,6 +427,49 @@ fn insert_disk_subtree(
     }
 }
 
+pub fn cache_owns_path(cache_key: &str, path: &str) -> bool {
+    let norm_cache = normalize_node_path(cache_key);
+    let norm_path = normalize_node_path(path);
+    if norm_cache.is_empty() || norm_path.is_empty() {
+        return false;
+    }
+    if norm_path == norm_cache {
+        return true;
+    }
+    if norm_cache.ends_with('\\') {
+        norm_path.starts_with(&norm_cache)
+    } else {
+        norm_path.starts_with(&format!("{}\\", norm_cache))
+    }
+}
+
+pub fn is_definitely_missing_on_disk(path: &str) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{
+            GetLastError, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
+        };
+        let wide: Vec<u16> = std::ffi::OsStr::new(path)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+        if attrs != INVALID_FILE_ATTRIBUTES {
+            return false;
+        }
+        let err = unsafe { GetLastError() };
+        err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND
+    }
+    #[cfg(not(windows))]
+    {
+        !Path::new(path).exists()
+    }
+}
+
 /// Inserts or updates `target_paths` from disk into `ScanState` (replacing any stale entries
 /// at those paths), updating parent sizes/counts, extension stats, and `ScanSummary`.
 pub fn upsert_paths_into_scan_state(
@@ -438,12 +481,34 @@ pub fn upsert_paths_into_scan_state(
         return None;
     }
 
-    // Deduplicate existing targets and prune stale versions first so replacement is clean
-    let existing_targets: Vec<String> = target_paths
-        .iter()
-        .filter(|p| Path::new(p).exists())
-        .cloned()
-        .collect();
+    // Deduplicate paths and remove nested children when an ancestor is already present
+    let mut seen_norm: HashSet<String> = HashSet::new();
+    let mut deduped: Vec<(String, String)> = Vec::new();
+    for p in target_paths {
+        let norm = normalize_node_path(p);
+        if !norm.is_empty() && Path::new(p).exists() && seen_norm.insert(norm.clone()) {
+            deduped.push((p.clone(), norm));
+        }
+    }
+    // Sort shortest normalized paths first so parent directories precede their descendants
+    deduped.sort_by_key(|(_, norm)| norm.len());
+
+    let mut accepted_norms: Vec<String> = Vec::with_capacity(deduped.len());
+    let mut existing_targets: Vec<String> = Vec::with_capacity(deduped.len());
+    for (raw, norm) in deduped {
+        let covered_by_parent = accepted_norms.iter().any(|p| {
+            if p.ends_with('\\') {
+                norm.starts_with(p)
+            } else {
+                norm.starts_with(&format!("{}\\", p))
+            }
+        });
+        if !covered_by_parent {
+            accepted_norms.push(norm);
+            existing_targets.push(raw);
+        }
+    }
+
     if existing_targets.is_empty() {
         return None;
     }
@@ -553,66 +618,57 @@ pub fn apply_tree_changes_and_emit(
         return false;
     }
 
-    let mut prunes_by_drive: HashMap<String, Vec<String>> = HashMap::new();
-    for p in pruned_paths {
-        let dk = extract_drive_key(p);
-        if !dk.is_empty() {
-            prunes_by_drive.entry(dk).or_default().push(p.clone());
-        }
-    }
-
-    let mut upserts_by_drive: HashMap<String, Vec<String>> = HashMap::new();
-    for p in upserted_paths {
-        let dk = extract_drive_key(p);
-        if !dk.is_empty() {
-            upserts_by_drive.entry(dk).or_default().push(p.clone());
-        }
-    }
-
-    let all_drives: HashSet<String> = prunes_by_drive
-        .keys()
-        .chain(upserts_by_drive.keys())
-        .cloned()
-        .collect();
-
     let mut updated_summaries: Vec<(String, ScanSummary, Vec<String>)> = Vec::new();
 
     if let Ok(mut caches) = state.drive_caches.write() {
-        for drive_key in all_drives {
-            if let Some(cache) = caches.get_mut(&drive_key) {
-                if let Ok(mut scan_guard) = cache.scan_state.write() {
-                    let mut drive_changed = false;
-                    let mut removed_for_drive = Vec::new();
-                    let mut latest_summary = None;
+        for (cache_key, cache) in caches.iter_mut() {
+            let to_prune: Vec<String> = pruned_paths
+                .iter()
+                .filter(|p| cache_owns_path(cache_key, p))
+                .cloned()
+                .collect();
+            let to_upsert: Vec<String> = upserted_paths
+                .iter()
+                .filter(|p| cache_owns_path(cache_key, p))
+                .cloned()
+                .collect();
 
-                    if let Some(to_prune) = prunes_by_drive.get(&drive_key) {
-                        if let Some((sum, pruned)) = prune_paths_from_scan_state(
-                            &mut scan_guard,
-                            &cache.category_tree_cache,
-                            to_prune,
-                        ) {
-                            drive_changed = true;
-                            removed_for_drive = pruned;
-                            latest_summary = Some(sum);
-                        }
+            if to_prune.is_empty() && to_upsert.is_empty() {
+                continue;
+            }
+
+            if let Ok(mut scan_guard) = cache.scan_state.write() {
+                let mut drive_changed = false;
+                let mut removed_for_drive = Vec::new();
+                let mut latest_summary = None;
+
+                if !to_prune.is_empty() {
+                    if let Some((sum, pruned)) = prune_paths_from_scan_state(
+                        &mut scan_guard,
+                        &cache.category_tree_cache,
+                        &to_prune,
+                    ) {
+                        drive_changed = true;
+                        removed_for_drive = pruned;
+                        latest_summary = Some(sum);
                     }
+                }
 
-                    if let Some(to_upsert) = upserts_by_drive.get(&drive_key) {
-                        if let Some(sum) = upsert_paths_into_scan_state(
-                            &mut scan_guard,
-                            &cache.category_tree_cache,
-                            to_upsert,
-                        ) {
-                            drive_changed = true;
-                            latest_summary = Some(sum);
-                        }
+                if !to_upsert.is_empty() {
+                    if let Some(sum) = upsert_paths_into_scan_state(
+                        &mut scan_guard,
+                        &cache.category_tree_cache,
+                        &to_upsert,
+                    ) {
+                        drive_changed = true;
+                        latest_summary = Some(sum);
                     }
+                }
 
-                    if drive_changed {
-                        if let Some(sum) = latest_summary {
-                            cache.summary = sum.clone();
-                            updated_summaries.push((drive_key, sum, removed_for_drive));
-                        }
+                if drive_changed {
+                    if let Some(sum) = latest_summary {
+                        cache.summary = sum.clone();
+                        updated_summaries.push((cache_key.clone(), sum, removed_for_drive));
                     }
                 }
             }
@@ -649,35 +705,62 @@ pub fn extract_drive_key(path: &str) -> String {
     normalize_drive_key(path)
 }
 
+pub fn stop_all_drive_watchers(tracker: &SyncTracker) {
+    if let Ok(mut watched) = tracker.watched_drives.lock() {
+        for (_, stop_flag) in watched.iter() {
+            stop_flag.store(true, Ordering::SeqCst);
+        }
+        watched.clear();
+    }
+}
+
 pub fn start_drive_watcher(
-    drive_key: String,
+    _cache_key: String,
     root_path: String,
     tracker: Arc<SyncTracker>,
 ) {
     #[cfg(windows)]
     {
-        {
-            let Ok(mut watched) = tracker.watched_drives.lock() else {
-                return;
-            };
-            if let Some(existing_stop) = watched.get(&drive_key) {
-                if !existing_stop.load(Ordering::Relaxed) {
-                    return;
-                }
-            }
-            let stop_flag = Arc::new(AtomicBool::new(false));
-            watched.insert(drive_key.clone(), Arc::clone(&stop_flag));
-            drop(watched);
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+        const DRIVE_FIXED: u32 = 3;
 
-            let tracker_for_thread = Arc::clone(&tracker);
-            std::thread::spawn(move || {
-                run_windows_drive_watcher(drive_key, root_path, tracker_for_thread, stop_flag);
-            });
+        let drive_key = extract_drive_key(&root_path);
+        if drive_key.is_empty() {
+            return;
         }
+
+        // Only hold watchers on fixed local drives so removable USB drives can always safely eject
+        let wide_vol: Vec<u16> = std::ffi::OsStr::new(&drive_key)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dtype = unsafe { GetDriveTypeW(wide_vol.as_ptr()) };
+        if dtype != DRIVE_FIXED {
+            return;
+        }
+
+        let watch_root = drive_key.clone();
+        let Ok(mut watched) = tracker.watched_drives.lock() else {
+            return;
+        };
+        if let Some(existing_stop) = watched.get(&drive_key) {
+            if !existing_stop.load(Ordering::Relaxed) {
+                return;
+            }
+        }
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        watched.insert(drive_key.clone(), Arc::clone(&stop_flag));
+        drop(watched);
+
+        let tracker_for_thread = Arc::clone(&tracker);
+        std::thread::spawn(move || {
+            run_windows_drive_watcher(drive_key, watch_root, tracker_for_thread, stop_flag);
+        });
     }
     #[cfg(not(windows))]
     {
-        let _ = (drive_key, root_path, tracker);
+        let _ = (_cache_key, root_path, tracker);
     }
 }
 
@@ -849,18 +932,28 @@ pub fn reconcile_all_scanned_drives(app: &AppHandle) -> bool {
         }
 
         // 3. Also spot-check top-level root children (fast, typically < 150 items per drive)
-        let cached_keys_and_roots: Vec<(String, Arc<std::sync::RwLock<ScanState>>)> = state
+        let cached_keys_and_roots: Vec<(String, String, Arc<std::sync::RwLock<ScanState>>)> = state
             .drive_caches
             .read()
-            .map(|m| m.iter().map(|(k, v)| (k.clone(), Arc::clone(&v.scan_state))).collect())
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| (k.clone(), v.summary.root_path.clone(), Arc::clone(&v.scan_state)))
+                    .collect()
+            })
             .unwrap_or_default();
 
-        for (drive_key, scan_arc) in cached_keys_and_roots {
+        let mut active_drive_mounts: HashSet<String> = HashSet::new();
+        for (cache_key, root_path, scan_arc) in cached_keys_and_roots {
+            // Skip unplugged or unavailable drives/roots so disconnected drives aren't wiped
+            if !Path::new(&root_path).exists() {
+                continue;
+            }
+            active_drive_mounts.insert(extract_drive_key(&root_path));
             if let Ok(guard) = scan_arc.read() {
                 if !guard.nodes.is_empty() && guard.root_id < guard.nodes.len() {
                     let root_children = &guard.nodes[guard.root_id].children;
                     if root_children.len() <= 500 {
-                        let entry = candidates_by_drive.entry(drive_key).or_default();
+                        let entry = candidates_by_drive.entry(cache_key).or_default();
                         for &cid in root_children {
                             if cid < guard.nodes.len() && !guard.nodes[cid].path.is_empty() {
                                 entry.push(guard.nodes[cid].path.clone());
@@ -871,16 +964,21 @@ pub fn reconcile_all_scanned_drives(app: &AppHandle) -> bool {
             }
         }
 
-        // Verify disk existence once per unique candidate path
+        // Verify disk existence using GetFileAttributesW error code (so sharing/access-denied system
+        // files like pagefile.sys or System Volume Information are never treated as deleted).
         let mut confirmed_missing: Vec<String> = Vec::new();
         let mut seen_norm: HashSet<String> = HashSet::new();
-        for (_dk, paths) in candidates_by_drive {
+        for (dk, paths) in candidates_by_drive {
+            let vol = extract_drive_key(&dk);
+            if !vol.is_empty() && !active_drive_mounts.is_empty() && !Path::new(&vol).exists() {
+                continue;
+            }
             for p in paths {
                 let norm = normalize_node_path(&p);
                 if norm.is_empty() || !seen_norm.insert(norm) {
                     continue;
                 }
-                if !Path::new(&p).exists() {
+                if is_definitely_missing_on_disk(&p) {
                     confirmed_missing.push(p);
                 }
             }
@@ -1154,5 +1252,13 @@ mod tests {
         assert_eq!(state.extension_stats[0].total_size, 400);
 
         let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn cache_owns_path_matches_drive_roots_and_subfolder_scans() {
+        assert!(cache_owns_path("c:\\", "C:\\Work\\file.txt"));
+        assert!(cache_owns_path("c:\\work", "c:\\work\\sub\\a.mp4"));
+        assert!(!cache_owns_path("c:\\work", "c:\\workplace\\a.mp4"));
+        assert!(!cache_owns_path("d:\\", "c:\\work\\a.mp4"));
     }
 }

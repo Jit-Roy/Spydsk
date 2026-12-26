@@ -33,6 +33,7 @@ import {
   handleHorizontalToolbarWheel,
   normalizeDriveKey,
   isEditableEventTarget,
+  isPathProtectedByRules,
 } from '../utils';
 
 interface ScanTreeUpdatedPayload {
@@ -46,6 +47,7 @@ interface MainContentViewProps {
   isScanning: boolean;
   progress: ScanProgress | null;
   selectedPath: string;
+  driveSyncKey: string;
   onStartScan: () => void;
   selectedCategory: CategoryFilterType;
   onSelectCategory: (cat: CategoryFilterType) => void;
@@ -78,6 +80,7 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
   isScanning,
   progress,
   selectedPath,
+  driveSyncKey,
   onStartScan,
   selectedCategory,
   onSelectCategory,
@@ -120,6 +123,7 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
   const [treeSearchResults, setTreeSearchResults] = useState<FileNodeDto[]>([]);
   const [loadingTreeSearch, setLoadingTreeSearch] = useState<boolean>(false);
   const [treeSyncVersion, setTreeSyncVersion] = useState<number>(0);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   // In-flight load guard + live refs for async deletion reconciliation
   const loadingNodesRef = useRef<Set<number>>(new Set());
@@ -197,7 +201,9 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
   // Global Keyboard Shortcuts (Ctrl+C, Ctrl+X, Ctrl+V, Delete, Enter, Alt+Enter)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (isEditableEventTarget(e.target)) return;
+      if (e.repeat || isEditableEventTarget(e.target)) return;
+      const el = e.target as HTMLElement | null;
+      if (el?.closest('button, a, [role="button"]')) return;
       if (!selectedNode) return;
 
       if (e.ctrlKey && e.key.toLowerCase() === 'c') {
@@ -208,7 +214,7 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
         handleCut(selectedNode.path);
       } else if (e.ctrlKey && e.key.toLowerCase() === 'v') {
         e.preventDefault();
-        handlePaste(selectedNode.is_dir ? selectedNode.path : selectedPath);
+        handlePaste(selectedNode.path || selectedPath);
       } else if (e.key === 'Delete') {
         e.preventDefault();
         handleDelete(selectedNode);
@@ -226,15 +232,21 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [selectedNode, clipboardAction, selectedPath]);
 
-  // Load root children for Tree View (re-loads when rootId, selectedCategory, or settings.minFileSizeKb changes)
+  // Clear selection whenever view/filter/search/drive changes so stale shortcuts cannot act on hidden rows
+  useEffect(() => {
+    setSelectedPathState(null);
+    setSelectedNode(null);
+  }, [selectedPath, driveSyncKey, selectedCategory, activeView, debouncedSearch, settings?.minFileSizeKb]);
+
+  // Load root children for Tree View only after backend active_drive matches selectedPath
   useEffect(() => {
     loadingNodesRef.current.clear();
-    if (rootId !== null) {
+    if (rootId !== null && normalizeDriveKey(driveSyncKey) === normalizeDriveKey(selectedPath)) {
       setExpanded({});
       setExpandedFileStacks({});
       setChildrenMap({});
       loadChildren(rootId, true);
-    } else {
+    } else if (rootId === null) {
       setRootNodes([]);
       setExpanded({});
       setExpandedFileStacks({});
@@ -244,13 +256,17 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
       setSelectedPathState(null);
       setSelectedNode(null);
     }
-  }, [rootId, selectedPath, selectedCategory, settings?.minFileSizeKb]);
+  }, [rootId, selectedPath, driveSyncKey, selectedCategory, settings?.minFileSizeKb]);
 
   // Flat files mode is ONLY active when user explicitly chooses File View
   const isFlatFilesMode = activeView === 'file';
 
   useEffect(() => {
-    if (rootId === null || !isFlatFilesMode) {
+    if (
+      rootId === null ||
+      !isFlatFilesMode ||
+      normalizeDriveKey(driveSyncKey) !== normalizeDriveKey(selectedPath)
+    ) {
       return;
     }
 
@@ -290,6 +306,7 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
     activeView,
     rootId,
     selectedPath,
+    driveSyncKey,
     isFlatFilesMode,
     settings?.minFileSizeKb,
     debouncedSearch,
@@ -298,7 +315,12 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
 
   // Full-drive search when in Tree View so nested folders & small files match too
   useEffect(() => {
-    if (rootId === null || isFlatFilesMode || !debouncedSearch) {
+    if (
+      rootId === null ||
+      isFlatFilesMode ||
+      !debouncedSearch ||
+      normalizeDriveKey(driveSyncKey) !== normalizeDriveKey(selectedPath)
+    ) {
       return;
     }
 
@@ -337,6 +359,7 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
     selectedCategory,
     rootId,
     selectedPath,
+    driveSyncKey,
     isFlatFilesMode,
     settings?.minFileSizeKb,
     debouncedSearch,
@@ -433,52 +456,71 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
   // Context Menu Actions
   const handleOpen = async (path: string) => {
     setContextMenu(null);
+    setActionError(null);
     try {
       await invoke('open_file', { path });
     } catch (err) {
       console.error('Failed to open:', err);
+      setActionError(String(err));
     }
   };
 
   const handleRevealInExplorer = async (path: string) => {
     setContextMenu(null);
+    setActionError(null);
     try {
       await invoke('open_in_explorer', { path });
     } catch (err) {
       console.error('Failed to reveal in explorer:', err);
+      setActionError(String(err));
     }
   };
 
   const handleCut = (path: string) => {
     setContextMenu(null);
+    if (isPathIgnored(path)) {
+      setActionError('Cannot cut a protected path configured in Settings.');
+      return;
+    }
+    setActionError(null);
     setClipboardAction({ type: 'cut', path });
-    navigator.clipboard.writeText(path);
+    navigator.clipboard.writeText(path).catch(() => {});
   };
 
   const handleCopy = (path: string) => {
     setContextMenu(null);
+    setActionError(null);
     setClipboardAction({ type: 'copy', path });
-    navigator.clipboard.writeText(path);
+    navigator.clipboard.writeText(path).catch(() => {});
   };
 
-  const handlePaste = async (destFolder: string) => {
+  const handlePaste = async (destTarget: string) => {
     setContextMenu(null);
     if (!clipboardAction) return;
+    setActionError(null);
 
     try {
       await invoke('paste_file', {
         source: clipboardAction.path,
-        destinationFolder: destFolder,
+        destinationFolder: destTarget,
         isCut: clipboardAction.type === 'cut',
       });
-      setClipboardAction(null);
+      if (clipboardAction.type === 'cut') {
+        setClipboardAction(null);
+      }
     } catch (err) {
       console.error('Failed to paste:', err);
+      setActionError(String(err));
     }
   };
 
   const handleDelete = async (item: { id: number | string; path: string }) => {
     setContextMenu(null);
+    if (isPathIgnored(item.path)) {
+      setActionError('Cannot delete a protected path configured in Settings.');
+      return;
+    }
+    setActionError(null);
     try {
       await invoke('delete_to_trash', { path: item.path });
       // Remove from flat files & search results
@@ -501,15 +543,18 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
       }
     } catch (err) {
       console.error('Failed to delete to trash:', err);
+      setActionError(String(err));
     }
   };
 
   const handleProperties = async (path: string) => {
     setContextMenu(null);
+    setActionError(null);
     try {
       await invoke('show_file_properties', { path });
     } catch (err) {
       console.error('Failed to open properties:', err);
+      setActionError(String(err));
     }
   };
 
@@ -617,6 +662,7 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
               onClick={(e) => {
                 e.stopPropagation();
                 setSelectedPathState(`stack_${parentId}`);
+                setSelectedNode(null);
               }}
             >
               <td className="col-name" style={{ paddingLeft: `${depth * 20 + 8}px` }}>
@@ -822,22 +868,8 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
     );
   };
 
-  const isPathIgnored = (itemPath: string, itemName?: string): boolean => {
-    if (!settings?.protectedPaths || settings.protectedPaths.length === 0) return false;
-    const norm = (itemPath || '').toLowerCase().replace(/\\+$/, '').replace(/\//g, '\\');
-    const normName = (itemName || '').toLowerCase().trim();
-    return settings.protectedPaths.some((p) => {
-      const pNorm = p.trim().toLowerCase().replace(/\\+$/, '').replace(/\//g, '\\');
-      if (!pNorm) return false;
-      if (norm === pNorm || norm.startsWith(pNorm + '\\')) return true;
-      if (normName === pNorm) return true;
-      const parts = norm.split('\\');
-      if (parts.includes(pNorm)) return true;
-      const pLeaf = pNorm.substring(pNorm.lastIndexOf('\\') + 1);
-      if (normName && normName === pLeaf) return true;
-      return false;
-    });
-  };
+  const isPathIgnored = (itemPath: string, itemName?: string): boolean =>
+    isPathProtectedByRules(itemPath, itemName, settings?.protectedPaths);
 
   const filterHidden = (nodes: FileNodeDto[]): FileNodeDto[] => {
     if (settings?.showHiddenSystemFiles) return nodes;
@@ -854,7 +886,6 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
   };
 
   const activeSearchQuery = searchFilter.trim().toLowerCase();
-  const maxFilteredSize = flatFiles.length > 0 ? flatFiles[0].size : 1;
   const filteredFlatFiles = filterVisibleNodes(flatFiles);
   const sortedFlatFiles = sortNodes(filteredFlatFiles);
 
@@ -866,6 +897,8 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
         return hay.includes(activeSearchQuery.replace(/\//g, '\\'));
       })
     : sortedFlatFiles;
+
+  const maxFilteredSize = displayedFlatFiles.reduce((m, f) => Math.max(m, f.size), 0);
 
   const filteredRootNodes = filterVisibleNodes(rootNodes);
   const isTreeSearchActive = !!debouncedSearch;
@@ -1015,6 +1048,20 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
         </div>
       </div>
 
+      {actionError && (
+        <div className="clean-success-banner" style={{ margin: '0 16px 8px', borderColor: '#ef4444', color: '#fca5a5' }}>
+          <span>{actionError}</span>
+          <button
+            type="button"
+            className="toolbar-filter-clear-btn"
+            onClick={() => setActionError(null)}
+            title="Dismiss"
+          >
+            <X size={12} />
+          </button>
+        </div>
+      )}
+
       {/* Main Workspace: Logo Pre-Scan / Scanning View / Table */}
       {rootId === null && !isScanning ? (
         <div className="standby-hero-container">
@@ -1153,7 +1200,10 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
                 </tr>
               ) : displayedFlatFiles.length > 0 ? (
                 displayedFlatFiles.map((file) => {
-                  const pct = Math.max(2, (file.size / maxFilteredSize) * 100);
+                  const pct =
+                    maxFilteredSize > 0
+                      ? Math.max(2, (file.size / maxFilteredSize) * 100)
+                      : 0;
                   const folderPath =
                     file.path.substring(0, file.path.lastIndexOf('\\') + 1) || file.path;
                   const isSelected = selectedPathState === file.path;
@@ -1354,9 +1404,7 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
             className={`ctx-menu-item ${!clipboardAction ? 'disabled' : ''}`}
             onClick={() => {
               if (clipboardAction) {
-                handlePaste(
-                  contextMenu.item.is_dir ? contextMenu.item.path : selectedPath
-                );
+                handlePaste(contextMenu.item.path || selectedPath);
               }
             }}
           >

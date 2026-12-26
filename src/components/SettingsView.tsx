@@ -82,10 +82,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           setUpdateStatus(`New release available: ${latestTag}`);
         }
       } else {
-        setUpdateStatus('You are running the latest build (v1)');
+        setUpdateStatus(`Could not check updates (HTTP ${res.status})`);
       }
     } catch {
-      setUpdateStatus('Spydsk is up to date (v1)');
+      setUpdateStatus('Could not reach GitHub Releases (offline or rate-limited)');
     } finally {
       setCheckingUpdate(false);
     }
@@ -229,9 +229,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       value={settings.minFileSizeValue === 0 ? '' : String(settings.minFileSizeValue)}
                       onChange={(e) => {
                         const raw = e.target.value.replace(/\D/g, '');
-                        const numVal = raw === '' ? 0 : parseInt(raw, 10);
+                        const parsed = raw === '' ? 0 : parseInt(raw, 10);
                         const unit = settings.minFileSizeUnit || 'KB';
                         const mult = unit === 'GB' ? 1024 * 1024 : unit === 'MB' ? 1024 : 1;
+                        // Keep minFileSizeKb * 1024 well within safe integer / Rust u64 range
+                        const maxForUnit = Math.floor(1_000_000_000 / mult);
+                        const numVal = Number.isFinite(parsed) ? Math.min(parsed, maxForUnit) : 0;
                         onUpdateSettings({
                           minFileSizeValue: numVal,
                           minFileSizeKb: numVal * mult,

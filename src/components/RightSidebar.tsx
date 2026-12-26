@@ -16,9 +16,9 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
   isScanned,
   scanUnitFormat,
 }) => {
-  const totalBytes = currentDrive?.total_bytes || 181.7 * 1024 ** 3;
-  const usedBytes = currentDrive?.used_bytes || 0;
-  const freeBytes = currentDrive?.free_bytes || Math.max(0, totalBytes - usedBytes);
+  const totalBytes = currentDrive?.total_bytes ?? 0;
+  const usedBytes = currentDrive?.used_bytes ?? 0;
+  const freeBytes = currentDrive?.free_bytes ?? Math.max(0, totalBytes - usedBytes);
 
   const percentUsed = currentDrive?.percent_used != null
     ? currentDrive.percent_used
