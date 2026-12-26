@@ -393,7 +393,7 @@ body,
   align-items: center;
   flex-wrap: nowrap;
   gap: 12px;
-  flex: 1 0 auto;
+  flex: 1 1 auto;
   min-width: 0;
 }
 
@@ -910,6 +910,8 @@ body,
   font-size: 13px;
   color: #ffffff;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* Name Cell */

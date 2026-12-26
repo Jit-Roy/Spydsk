@@ -115,6 +115,11 @@ pub async fn start_scan(
     let active_drive = Arc::clone(&state.active_drive);
     let sync_tracker = Arc::clone(&state.sync_tracker);
     let scan_key = normalize_drive_key(&path);
+    if !scan_key.is_empty() {
+        if let Ok(mut active) = state.active_drive.write() {
+            *active = scan_key.clone();
+        }
+    }
 
     let res = tauri::async_runtime::spawn_blocking(move || {
         let outcome = perform_scan(&app, path, cancel_flag, options);
@@ -146,8 +151,11 @@ pub async fn start_scan(
                 if let Ok(mut caches) = drive_caches.write() {
                     caches.insert(key.clone(), entry);
                 }
+                // Only set active_drive if still unset (never clobber an explicit drive switch made while scanning)
                 if let Ok(mut active) = active_drive.write() {
-                    *active = key.clone();
+                    if active.is_empty() {
+                        *active = key.clone();
+                    }
                 }
 
                 // Clear stale queued deletions for this drive since scan is now fresh, then ensure watcher runs.
@@ -634,44 +642,22 @@ fn is_reparse_or_symlink(path: &std::path::Path) -> bool {
     false
 }
 
-fn empty_recycle_bin_drive(drive_letter: char) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::UI::Shell::{
-            SHEmptyRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND,
-        };
-        let root = format!("{}:\\", drive_letter);
-        let wide: Vec<u16> = std::ffi::OsStr::new(&root)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let hr = unsafe {
-            SHEmptyRecycleBinW(
-                std::ptr::null_mut(),
-                wide.as_ptr(),
-                SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND,
-            )
-        };
-        hr == 0
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = drive_letter;
-        false
-    }
-}
-
 fn move_path_to_trash(path: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::UI::Shell::{
-            SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, FO_DELETE,
-            SHFILEOPSTRUCTW,
+            SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+            FO_DELETE, SHFILEOPSTRUCTW,
         };
 
-        let normalized = path.trim().replace('/', "\\");
+        let replaced = path.trim().replace('/', "\\");
+        let trimmed = replaced.trim_end_matches('\\');
+        if trimmed.is_empty() || (trimmed.len() == 2 && trimmed.ends_with(':')) {
+            return Err("Refusing to delete a drive root or empty path".to_string());
+        }
+        let normalized = trimmed.to_string();
+        let _com = crate::deep_clean::ComApartmentGuard::init();
         let mut wide_path: Vec<u16> = std::ffi::OsStr::new(&normalized).encode_wide().collect();
         // SHFileOperation requires double null termination
         wide_path.push(0);
@@ -682,7 +668,7 @@ fn move_path_to_trash(path: &str) -> Result<(), String> {
             wFunc: FO_DELETE,
             pFrom: wide_path.as_ptr(),
             pTo: std::ptr::null(),
-            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT) as u16,
+            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16,
             fAnyOperationsAborted: 0,
             hNameMappings: std::ptr::null_mut(),
             lpszProgressTitle: std::ptr::null(),
@@ -901,6 +887,26 @@ fn resolve_unique_copy_path(
     target_dir.join(filename)
 }
 
+fn clear_readonly_recursive(path: &std::path::Path) {
+    if is_reparse_or_symlink(path) {
+        return;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+        if meta.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    clear_readonly_recursive(&entry.path());
+                }
+            }
+        }
+    }
+}
+
 #[tauri::command]
 pub fn paste_file(
     app: AppHandle,
@@ -948,10 +954,18 @@ pub fn paste_file(
                     return Err("Cannot move folders containing symlinks or junctions across drives".to_string());
                 }
                 copy_dir_recursive(src, &target_path)?;
-                std::fs::remove_dir_all(src).map_err(|e| e.to_string())?;
+                clear_readonly_recursive(src);
+                if let Err(e) = std::fs::remove_dir_all(src) {
+                    let _ = std::fs::remove_dir_all(&target_path);
+                    return Err(format!("Failed to remove source folder after move: {}", e));
+                }
             } else {
                 std::fs::copy(src, &target_path).map_err(|e| e.to_string())?;
-                std::fs::remove_file(src).map_err(|e| e.to_string())?;
+                clear_readonly_recursive(src);
+                if let Err(e) = std::fs::remove_file(src) {
+                    let _ = std::fs::remove_file(&target_path);
+                    return Err(format!("Failed to remove source file after move: {}", e));
+                }
             }
         }
         let target_str = target_path.to_string_lossy().to_string();
@@ -1117,16 +1131,35 @@ fn fast_win32_scan_dir(dir_path: &str, max_depth: usize, current_depth: usize) -
     (total_size, total_files)
 }
 
-fn purge_dir_contents(path: &std::path::Path) -> (u64, usize) {
+fn purge_dir_contents_filtered(
+    path: &std::path::Path,
+    excluded_lower: &std::collections::HashSet<String>,
+    protected_lower: &[String],
+) -> (u64, usize) {
     if !path.exists() || is_reparse_or_symlink(path) {
         return (0, 0);
     }
+    let path_str = path.to_string_lossy().to_string();
+    let path_norm = crate::deep_clean::normalize_path_lower(&path_str);
+    if excluded_lower.contains(&path_norm)
+        || crate::deep_clean::path_matches_protected(&path_str, protected_lower)
+    {
+        return (0, 0);
+    }
+
     let mut freed_bytes = 0u64;
     let mut removed_files = 0usize;
 
     if let Ok(entries) = std::fs::read_dir(path) {
         for entry in entries.flatten() {
             let p = entry.path();
+            let p_str = p.to_string_lossy().to_string();
+            let p_norm = crate::deep_clean::normalize_path_lower(&p_str);
+            if excluded_lower.contains(&p_norm)
+                || crate::deep_clean::path_matches_protected(&p_str, protected_lower)
+            {
+                continue;
+            }
             let Ok(meta) = std::fs::symlink_metadata(&p) else {
                 continue;
             };
@@ -1142,7 +1175,8 @@ fn purge_dir_contents(path: &std::path::Path) -> (u64, usize) {
                     removed_files += 1;
                 }
             } else if meta.is_dir() {
-                let (sub_freed, sub_count) = purge_dir_contents(&p);
+                let (sub_freed, sub_count) =
+                    purge_dir_contents_filtered(&p, excluded_lower, protected_lower);
                 freed_bytes += sub_freed;
                 removed_files += sub_count;
                 let _ = std::fs::remove_dir(&p);
@@ -1185,13 +1219,20 @@ impl CategorySpec {
 }
 
 #[tauri::command]
-pub async fn quick_clean_scan(drive: String) -> Result<QuickCleanResult, String> {
-    tauri::async_runtime::spawn_blocking(move || quick_clean_scan_blocking(&drive))
+pub async fn quick_clean_scan(
+    drive: String,
+    protected_paths: Option<Vec<String>>,
+) -> Result<QuickCleanResult, String> {
+    let prot = crate::deep_clean::normalize_protected_rules(protected_paths);
+    tauri::async_runtime::spawn_blocking(move || quick_clean_scan_blocking(&drive, &prot))
         .await
         .map_err(|e| format!("Quick clean scan failed: {}", e))?
 }
 
-fn quick_clean_scan_blocking(drive: &str) -> Result<QuickCleanResult, String> {
+fn quick_clean_scan_blocking(
+    drive: &str,
+    protected_lower: &[String],
+) -> Result<QuickCleanResult, String> {
     let start_time = std::time::Instant::now();
     let drive_letter = drive.chars().next().unwrap_or('C').to_ascii_uppercase();
 
@@ -1314,34 +1355,71 @@ fn quick_clean_scan_blocking(drive: &str) -> Result<QuickCleanResult, String> {
             if spec.id == "browser_cache" {
                 let (cat_size, cat_files, display_path) =
                     crate::browser_cache::scan_quick_clean_browser_caches();
+                let is_prot = !display_path.is_empty()
+                    && crate::deep_clean::path_matches_protected(&display_path, protected_lower);
                 return CleanCategoryItem {
                     id: spec.id.to_string(),
                     name: spec.name.to_string(),
                     description: spec.description.to_string(),
-                    path: display_path,
-                    size_bytes: cat_size,
-                    file_count: cat_files,
-                    is_selected: spec.is_selected,
+                    path: display_path.clone(),
+                    paths: if is_prot || display_path.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![display_path]
+                    },
+                    size_bytes: if is_prot { 0 } else { cat_size },
+                    file_count: if is_prot { 0 } else { cat_files },
+                    is_selected: if is_prot { false } else { spec.is_selected },
+                    is_safe: spec.is_safe,
+                };
+            }
+
+            if spec.id == "recycle_bin" {
+                let rb_path = spec
+                    .paths
+                    .first()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|| format!("{}:\\$Recycle.Bin", drive_letter));
+                let is_prot = crate::deep_clean::path_matches_protected(&rb_path, protected_lower);
+                let (sz, cnt) = if is_prot {
+                    (0, 0)
+                } else {
+                    crate::deep_clean::query_recycle_bin_drive(drive_letter)
+                };
+                return CleanCategoryItem {
+                    id: spec.id.to_string(),
+                    name: spec.name.to_string(),
+                    description: spec.description.to_string(),
+                    path: rb_path.clone(),
+                    paths: if is_prot { Vec::new() } else { vec![rb_path] },
+                    size_bytes: sz,
+                    file_count: cnt,
+                    is_selected: spec.is_selected && !is_prot && sz > 0,
                     is_safe: spec.is_safe,
                 };
             }
 
             let mut cat_size = 0u64;
             let mut cat_files = 0usize;
+            let mut active_paths = Vec::new();
 
             for p in &spec.paths {
+                let path_str = p.to_string_lossy().to_string();
+                if crate::deep_clean::path_matches_protected(&path_str, protected_lower) {
+                    continue;
+                }
                 if p.exists() {
-                    let path_str = p.to_string_lossy();
+                    active_paths.push(path_str.clone());
                     let (sz, cnt) = fast_win32_scan_dir(&path_str, spec.max_depth, 0);
                     cat_size += sz;
                     cat_files += cnt;
                 }
             }
 
-            let display_path = spec
-                .paths
+            let display_path = active_paths
                 .first()
-                .map(|p| p.to_string_lossy().to_string())
+                .cloned()
+                .or_else(|| spec.paths.first().map(|p| p.to_string_lossy().to_string()))
                 .unwrap_or_default();
 
             CleanCategoryItem {
@@ -1349,6 +1427,7 @@ fn quick_clean_scan_blocking(drive: &str) -> Result<QuickCleanResult, String> {
                 name: spec.name.to_string(),
                 description: spec.description.to_string(),
                 path: display_path,
+                paths: active_paths,
                 size_bytes: cat_size,
                 file_count: cat_files,
                 is_selected: spec.is_selected,
@@ -1375,7 +1454,17 @@ pub async fn quick_clean_purge(
     state: State<'_, AppState>,
     drive: String,
     category_ids: Vec<String>,
+    excluded_paths: Option<Vec<String>>,
+    protected_paths: Option<Vec<String>>,
 ) -> Result<(u64, usize), String> {
+    let prot_lower = crate::deep_clean::normalize_protected_rules(protected_paths);
+    let excl_set: std::collections::HashSet<String> = excluded_paths
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| crate::deep_clean::normalize_path_lower(&p))
+        .filter(|p| !p.is_empty())
+        .collect();
+
     let (total_freed, total_removed, purged_roots) = tauri::async_runtime::spawn_blocking(move || {
         let drive_letter = drive.chars().next().unwrap_or('C').to_ascii_uppercase();
         let mut total_freed = 0u64;
@@ -1390,21 +1479,21 @@ pub async fn quick_clean_purge(
             match cat_id.as_str() {
                 "user_temp" => {
                     let p = std::path::PathBuf::from(&local_appdata).join("Temp");
-                    let (f, c) = purge_dir_contents(&p);
+                    let (f, c) = purge_dir_contents_filtered(&p, &excl_set, &prot_lower);
                     if c > 0 { purged_roots.push(p.to_string_lossy().to_string()); }
                     total_freed += f;
                     total_removed += c;
                 }
                 "system_temp" => {
                     let p = std::path::PathBuf::from(&windir).join("Temp");
-                    let (f, c) = purge_dir_contents(&p);
+                    let (f, c) = purge_dir_contents_filtered(&p, &excl_set, &prot_lower);
                     if c > 0 { purged_roots.push(p.to_string_lossy().to_string()); }
                     total_freed += f;
                     total_removed += c;
                 }
                 "update_cache" => {
                     let p = std::path::PathBuf::from(&windir).join("SoftwareDistribution").join("Download");
-                    let (f, c) = purge_dir_contents(&p);
+                    let (f, c) = purge_dir_contents_filtered(&p, &excl_set, &prot_lower);
                     if c > 0 { purged_roots.push(p.to_string_lossy().to_string()); }
                     total_freed += f;
                     total_removed += c;
@@ -1412,8 +1501,8 @@ pub async fn quick_clean_purge(
                 "crash_dumps" => {
                     let p1 = std::path::PathBuf::from(&local_appdata).join("CrashDumps");
                     let p2 = std::path::PathBuf::from(&windir).join("Minidump");
-                    let (f1, c1) = purge_dir_contents(&p1);
-                    let (f2, c2) = purge_dir_contents(&p2);
+                    let (f1, c1) = purge_dir_contents_filtered(&p1, &excl_set, &prot_lower);
+                    let (f2, c2) = purge_dir_contents_filtered(&p2, &excl_set, &prot_lower);
                     if c1 > 0 { purged_roots.push(p1.to_string_lossy().to_string()); }
                     if c2 > 0 { purged_roots.push(p2.to_string_lossy().to_string()); }
                     total_freed += f1 + f2;
@@ -1422,8 +1511,8 @@ pub async fn quick_clean_purge(
                 "wer_reports" => {
                     let p1 = std::path::PathBuf::from(&program_data).join("Microsoft").join("Windows").join("WER").join("ReportArchive");
                     let p2 = std::path::PathBuf::from(&program_data).join("Microsoft").join("Windows").join("WER").join("ReportQueue");
-                    let (f1, c1) = purge_dir_contents(&p1);
-                    let (f2, c2) = purge_dir_contents(&p2);
+                    let (f1, c1) = purge_dir_contents_filtered(&p1, &excl_set, &prot_lower);
+                    let (f2, c2) = purge_dir_contents_filtered(&p2, &excl_set, &prot_lower);
                     if c1 > 0 { purged_roots.push(p1.to_string_lossy().to_string()); }
                     if c2 > 0 { purged_roots.push(p2.to_string_lossy().to_string()); }
                     total_freed += f1 + f2;
@@ -1432,8 +1521,8 @@ pub async fn quick_clean_purge(
                 "system_logs" => {
                     let p1 = std::path::PathBuf::from(&windir).join("System32").join("LogFiles");
                     let p2 = std::path::PathBuf::from(&windir).join("Logs");
-                    let (f1, c1) = purge_dir_contents(&p1);
-                    let (f2, c2) = purge_dir_contents(&p2);
+                    let (f1, c1) = purge_dir_contents_filtered(&p1, &excl_set, &prot_lower);
+                    let (f2, c2) = purge_dir_contents_filtered(&p2, &excl_set, &prot_lower);
                     if c1 > 0 { purged_roots.push(p1.to_string_lossy().to_string()); }
                     if c2 > 0 { purged_roots.push(p2.to_string_lossy().to_string()); }
                     total_freed += f1 + f2;
@@ -1447,17 +1536,24 @@ pub async fn quick_clean_purge(
                 }
                 "recycle_bin" => {
                     let root = format!("{}:\\$Recycle.Bin", drive_letter);
-                    let (est_sz, est_cnt) = fast_win32_scan_dir(&root, 4, 0);
-                    if est_cnt > 0 && empty_recycle_bin_drive(drive_letter) {
-                        purged_roots.push(root);
-                        total_freed += est_sz;
-                        total_removed += est_cnt;
+                    if !crate::deep_clean::path_matches_protected(&root, &prot_lower)
+                        && !excl_set.contains(&crate::deep_clean::normalize_path_lower(&root))
+                    {
+                        let (before_sz, before_cnt) =
+                            crate::deep_clean::query_recycle_bin_drive(drive_letter);
+                        if before_cnt > 0 && crate::deep_clean::empty_recycle_bin_drive(drive_letter) {
+                            let (after_sz, after_cnt) =
+                                crate::deep_clean::query_recycle_bin_drive(drive_letter);
+                            purged_roots.push(root);
+                            total_freed += before_sz.saturating_sub(after_sz);
+                            total_removed += before_cnt.saturating_sub(after_cnt);
+                        }
                     }
                 }
                 "drive_temp" => {
                     let root = format!("{}:\\Temp", drive_letter);
                     let p = std::path::PathBuf::from(&root);
-                    let (f, c) = purge_dir_contents(&p);
+                    let (f, c) = purge_dir_contents_filtered(&p, &excl_set, &prot_lower);
                     if c > 0 { purged_roots.push(root); }
                     total_freed += f;
                     total_removed += c;
@@ -1525,14 +1621,20 @@ pub async fn deep_clean_purge(
     state: State<'_, AppState>,
     drive: String,
     category_ids: Vec<String>,
+    excluded_paths: Option<Vec<String>>,
+    protected_paths: Option<Vec<String>>,
 ) -> Result<(u64, usize), String> {
     let deep_cache = Arc::clone(&state.deep_clean_cache);
+    let excl = excluded_paths.unwrap_or_default();
+    let prot = protected_paths.unwrap_or_default();
     let (freed, removed, purged_paths) = tauri::async_runtime::spawn_blocking(move || {
         crate::deep_clean::purge_deep_clean_categories(
             &drive,
             category_ids,
+            &excl,
+            &prot,
             &deep_cache,
-            purge_dir_contents,
+            purge_dir_contents_filtered,
         )
     })
     .await
@@ -1575,9 +1677,13 @@ fn find_dev_artifacts(
     current_path: &std::path::Path,
     max_depth: usize,
     current_depth: usize,
+    protected_lower: &[String],
     results: &mut Vec<crate::models::DevCleanItem>,
 ) {
     if current_depth > max_depth || !current_path.exists() {
+        return;
+    }
+    if crate::deep_clean::path_matches_protected(&current_path.to_string_lossy(), protected_lower) {
         return;
     }
 
@@ -1616,6 +1722,13 @@ fn find_dev_artifacts(
             if is_dir && !is_reparse {
                 if let Ok(name) = String::from_utf16(&find_data.cFileName[..name_len]) {
                     let sub_path = current_path.join(&name);
+                    let sub_str = sub_path.to_string_lossy().to_string();
+                    if crate::deep_clean::path_matches_protected(&sub_str, protected_lower) {
+                        if unsafe { FindNextFileW(handle, &mut find_data) } == 0 {
+                            break;
+                        }
+                        continue;
+                    }
                     let name_lower = name.to_lowercase();
 
                     let is_generic_build_dir = matches!(name_lower.as_str(), "target" | "dist" | "build");
@@ -1627,7 +1740,7 @@ fn find_dev_artifacts(
                         || (is_generic_build_dir && has_project_marker(current_path));
 
                     if is_dev_artifact {
-                        let (size, count) = fast_win32_scan_dir(&sub_path.to_string_lossy(), 10, 0);
+                        let (size, count) = fast_win32_scan_dir(&sub_str, 10, 0);
                         if size > 0 {
                             let parent_name = current_path
                                 .file_name()
@@ -1635,10 +1748,10 @@ fn find_dev_artifacts(
                                 .unwrap_or_else(|| "Project".to_string());
 
                             results.push(crate::models::DevCleanItem {
-                                id: sub_path.to_string_lossy().to_string(),
+                                id: sub_str.clone(),
                                 project_name: parent_name,
                                 artifact_type: name,
-                                path: sub_path.to_string_lossy().to_string(),
+                                path: sub_str,
                                 size_bytes: size,
                                 file_count: count,
                                 is_selected: is_unmistakable_artifact,
@@ -1661,7 +1774,7 @@ fn find_dev_artifacts(
     }
 
     for sub in subdirs_to_recurse {
-        find_dev_artifacts(&sub, max_depth, current_depth + 1, results);
+        find_dev_artifacts(&sub, max_depth, current_depth + 1, protected_lower, results);
     }
 }
 
@@ -1670,11 +1783,16 @@ fn find_dev_artifacts(
     _current_path: &std::path::Path,
     _max_depth: usize,
     _current_depth: usize,
+    _protected_lower: &[String],
     _results: &mut Vec<crate::models::DevCleanItem>,
 ) {}
 
 #[tauri::command]
-pub async fn dev_clean_scan(drive: String) -> Result<crate::models::DevCleanResult, String> {
+pub async fn dev_clean_scan(
+    drive: String,
+    protected_paths: Option<Vec<String>>,
+) -> Result<crate::models::DevCleanResult, String> {
+    let prot = crate::deep_clean::normalize_protected_rules(protected_paths);
     tauri::async_runtime::spawn_blocking(move || {
         let start_time = std::time::Instant::now();
         let drive_letter = drive.chars().next().unwrap_or('C').to_ascii_uppercase();
@@ -1699,7 +1817,7 @@ pub async fn dev_clean_scan(drive: String) -> Result<crate::models::DevCleanResu
         let mut all_items = Vec::new();
         for root in scan_roots {
             let mut root_items = Vec::new();
-            find_dev_artifacts(&root, 6, 0, &mut root_items);
+            find_dev_artifacts(&root, 6, 0, &prot, &mut root_items);
             all_items.extend(root_items);
         }
 
@@ -1725,14 +1843,30 @@ pub async fn dev_clean_purge(
     app: AppHandle,
     state: State<'_, AppState>,
     item_paths: Vec<String>,
+    excluded_paths: Option<Vec<String>>,
+    protected_paths: Option<Vec<String>>,
 ) -> Result<(u64, usize), String> {
     let paths_copy = item_paths.clone();
+    let prot_lower = crate::deep_clean::normalize_protected_rules(protected_paths);
+    let excl_set: std::collections::HashSet<String> = excluded_paths
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| crate::deep_clean::normalize_path_lower(&p))
+        .filter(|p| !p.is_empty())
+        .collect();
+
     let (total_freed, total_removed, purged_paths) = tauri::async_runtime::spawn_blocking(move || {
         let mut total_freed = 0u64;
         let mut total_removed = 0usize;
         let mut purged_paths = Vec::new();
 
         for path_str in paths_copy {
+            let p_norm = crate::deep_clean::normalize_path_lower(&path_str);
+            if excl_set.contains(&p_norm)
+                || crate::deep_clean::path_matches_protected(&path_str, &prot_lower)
+            {
+                continue;
+            }
             let p = std::path::PathBuf::from(&path_str);
             let Ok(meta) = std::fs::symlink_metadata(&p) else {
                 continue;
@@ -1741,7 +1875,7 @@ pub async fn dev_clean_purge(
                 continue;
             }
             if meta.is_dir() {
-                let (freed, count) = purge_dir_contents(&p);
+                let (freed, count) = purge_dir_contents_filtered(&p, &excl_set, &prot_lower);
                 let _ = std::fs::remove_dir(&p);
                 total_freed += freed;
                 total_removed += count;
@@ -1831,13 +1965,50 @@ fn files_are_byte_identical(a: &std::path::Path, b: &std::path::Path) -> bool {
 }
 
 #[cfg(windows)]
+fn file_volume_and_index(path: &std::path::Path) -> Option<(u32, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return None;
+    }
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    unsafe { CloseHandle(handle) };
+    if ok == 0 {
+        return None;
+    }
+    let fid = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+    Some((info.dwVolumeSerialNumber, fid))
+}
+
+#[cfg(windows)]
 fn collect_candidate_files(
     current_path: &std::path::Path,
     max_depth: usize,
     current_depth: usize,
+    protected_lower: &[String],
     files_out: &mut Vec<(String, u64)>,
 ) {
     if current_depth > max_depth || !current_path.exists() {
+        return;
+    }
+    if crate::deep_clean::path_matches_protected(&current_path.to_string_lossy(), protected_lower) {
         return;
     }
 
@@ -1878,7 +2049,10 @@ fn collect_candidate_files(
                     if let Ok(name) = String::from_utf16(&find_data.cFileName[..name_len]) {
                         let name_lower = name.to_lowercase();
                         if !name_lower.starts_with('.') && name_lower != "$recycle.bin" && name_lower != "system volume information" && name_lower != "windows" && name_lower != "appdata" {
-                            subdirs.push(current_path.join(name));
+                            let sub_p = current_path.join(name);
+                            if !crate::deep_clean::path_matches_protected(&sub_p.to_string_lossy(), protected_lower) {
+                                subdirs.push(sub_p);
+                            }
                         }
                     }
                 }
@@ -1887,7 +2061,10 @@ fn collect_candidate_files(
                 if size >= 10 * 1024 {
                     if let Ok(name) = String::from_utf16(&find_data.cFileName[..name_len]) {
                         let file_path = current_path.join(name);
-                        files_out.push((file_path.to_string_lossy().to_string(), size));
+                        let file_str = file_path.to_string_lossy().to_string();
+                        if !crate::deep_clean::path_matches_protected(&file_str, protected_lower) {
+                            files_out.push((file_str, size));
+                        }
                     }
                 }
             }
@@ -1903,7 +2080,7 @@ fn collect_candidate_files(
     }
 
     for sub in subdirs {
-        collect_candidate_files(&sub, max_depth, current_depth + 1, files_out);
+        collect_candidate_files(&sub, max_depth, current_depth + 1, protected_lower, files_out);
     }
 }
 
@@ -1912,17 +2089,25 @@ fn collect_candidate_files(
     _current_path: &std::path::Path,
     _max_depth: usize,
     _current_depth: usize,
+    _protected_lower: &[String],
     _files_out: &mut Vec<(String, u64)>,
 ) {}
 
 #[tauri::command]
-pub async fn duplicate_scan(drive: String) -> Result<crate::models::DuplicateFinderResult, String> {
-    tauri::async_runtime::spawn_blocking(move || duplicate_scan_blocking(&drive))
+pub async fn duplicate_scan(
+    drive: String,
+    protected_paths: Option<Vec<String>>,
+) -> Result<crate::models::DuplicateFinderResult, String> {
+    let prot = crate::deep_clean::normalize_protected_rules(protected_paths);
+    tauri::async_runtime::spawn_blocking(move || duplicate_scan_blocking(&drive, &prot))
         .await
         .map_err(|e| format!("Duplicate scan failed: {}", e))?
 }
 
-fn duplicate_scan_blocking(drive: &str) -> Result<crate::models::DuplicateFinderResult, String> {
+fn duplicate_scan_blocking(
+    drive: &str,
+    protected_lower: &[String],
+) -> Result<crate::models::DuplicateFinderResult, String> {
     let start_time = std::time::Instant::now();
     let drive_letter = drive.chars().next().unwrap_or('C').to_ascii_uppercase();
 
@@ -1942,7 +2127,7 @@ fn duplicate_scan_blocking(drive: &str) -> Result<crate::models::DuplicateFinder
 
     let mut all_files = Vec::new();
     for root in scan_roots {
-        collect_candidate_files(&root, 5, 0, &mut all_files);
+        collect_candidate_files(&root, 5, 0, protected_lower, &mut all_files);
     }
 
     let mut size_map: std::collections::HashMap<u64, Vec<String>> = std::collections::HashMap::new();
@@ -1958,8 +2143,31 @@ fn duplicate_scan_blocking(drive: &str) -> Result<crate::models::DuplicateFinder
     let duplicate_groups: Vec<crate::models::DuplicateGroup> = candidate_groups
         .into_par_iter()
         .flat_map(|(size, paths)| {
+            // Filter out NTFS hardlinks pointing to the exact same underlying file inode (deleting one frees 0 bytes)
+            #[cfg(windows)]
+            let unique_inode_paths: Vec<String> = {
+                let mut seen_ids = std::collections::HashSet::new();
+                let mut filtered = Vec::with_capacity(paths.len());
+                for p in paths {
+                    if let Some(id) = file_volume_and_index(std::path::Path::new(&p)) {
+                        if seen_ids.insert(id) {
+                            filtered.push(p);
+                        }
+                    } else {
+                        filtered.push(p);
+                    }
+                }
+                filtered
+            };
+            #[cfg(not(windows))]
+            let unique_inode_paths = paths;
+
+            if unique_inode_paths.len() < 2 {
+                return Vec::new();
+            }
+
             let mut partial_map: std::collections::HashMap<u64, Vec<String>> = std::collections::HashMap::new();
-            for p in paths {
+            for p in unique_inode_paths {
                 let path_buf = std::path::PathBuf::from(&p);
                 if let Some(h) = fast_partial_hash(&path_buf) {
                     partial_map.entry(h).or_default().push(p);
@@ -2142,39 +2350,55 @@ fn get_dir_size_and_count_shallow(path: &std::path::Path, max_depth: usize) -> (
 }
 
 #[tauri::command]
-pub fn list_category_children(path: String) -> Result<Vec<crate::models::CategoryChildItem>, String> {
-    let p = std::path::Path::new(&path);
-    if !p.exists() || is_reparse_or_symlink(p) {
-        return Ok(Vec::new());
-    }
+pub fn list_category_children(
+    path: String,
+    paths: Option<Vec<String>>,
+) -> Result<Vec<crate::models::CategoryChildItem>, String> {
+    let roots: Vec<String> = match paths {
+        Some(list) if !list.is_empty() => list,
+        _ => vec![path],
+    };
     let mut items = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(p) {
-        for entry in entries.flatten() {
-            let entry_path = entry.path();
-            if is_reparse_or_symlink(&entry_path) {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().to_string();
-            let mut is_dir = false;
-            let mut size = 0u64;
-            let mut count = 1;
-            if let Ok(meta) = std::fs::symlink_metadata(&entry_path) {
-                is_dir = meta.is_dir();
-                if is_dir {
-                    let (s, c) = get_dir_size_and_count_shallow(&entry_path, 2);
-                    size = s;
-                    count = c;
-                } else {
-                    size = meta.len();
+    let mut seen_paths = std::collections::HashSet::new();
+
+    for root_str in roots {
+        let p = std::path::Path::new(&root_str);
+        if !p.exists() || is_reparse_or_symlink(p) {
+            continue;
+        }
+        if let Ok(entries) = std::fs::read_dir(p) {
+            for entry in entries.flatten() {
+                let entry_path = entry.path();
+                if is_reparse_or_symlink(&entry_path) {
+                    continue;
                 }
+                let entry_str = entry_path.to_string_lossy().to_string();
+                let entry_key = crate::deep_clean::normalize_path_lower(&entry_str);
+                if !seen_paths.insert(entry_key) {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                let mut is_dir = false;
+                let mut size = 0u64;
+                let mut count = 1;
+                if let Ok(meta) = std::fs::symlink_metadata(&entry_path) {
+                    is_dir = meta.is_dir();
+                    if is_dir {
+                        let (s, c) = get_dir_size_and_count_shallow(&entry_path, 2);
+                        size = s;
+                        count = c;
+                    } else {
+                        size = meta.len();
+                    }
+                }
+                items.push(crate::models::CategoryChildItem {
+                    name,
+                    path: entry_str,
+                    is_dir,
+                    size_bytes: size,
+                    file_count: count,
+                });
             }
-            items.push(crate::models::CategoryChildItem {
-                name,
-                path: entry_path.to_string_lossy().to_string(),
-                is_dir,
-                size_bytes: size,
-                file_count: count,
-            });
         }
     }
     items.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
@@ -2189,13 +2413,19 @@ pub async fn purge_specific_paths(
     app: AppHandle,
     state: State<'_, AppState>,
     paths: Vec<String>,
+    protected_paths: Option<Vec<String>>,
 ) -> Result<(u64, usize), String> {
     let paths_copy = paths.clone();
+    let prot_lower = crate::deep_clean::normalize_protected_rules(protected_paths);
+    let empty_excl = std::collections::HashSet::new();
     let (freed, count, purged_paths) = tauri::async_runtime::spawn_blocking(move || {
         let mut freed = 0u64;
         let mut count = 0usize;
         let mut purged_paths = Vec::new();
         for p_str in paths_copy {
+            if crate::deep_clean::path_matches_protected(&p_str, &prot_lower) {
+                continue;
+            }
             let p = std::path::PathBuf::from(&p_str);
             let Ok(meta) = std::fs::symlink_metadata(&p) else {
                 continue;
@@ -2205,7 +2435,7 @@ pub async fn purge_specific_paths(
                 continue;
             }
             if meta.is_dir() {
-                let (f, c) = purge_dir_contents(&p);
+                let (f, c) = purge_dir_contents_filtered(&p, &empty_excl, &prot_lower);
                 if !crate::browser_cache::is_protected_browser_cache_root(&p) {
                     let _ = std::fs::remove_dir(&p);
                 }
@@ -2239,9 +2469,13 @@ fn find_space_saver_candidates(
     root: &std::path::Path,
     max_depth: usize,
     current_depth: usize,
+    protected_lower: &[String],
     results: &mut Vec<crate::models::SpaceSaverItem>,
 ) {
     if current_depth > max_depth {
+        return;
+    }
+    if crate::deep_clean::path_matches_protected(&root.to_string_lossy(), protected_lower) {
         return;
     }
 
@@ -2253,6 +2487,10 @@ fn find_space_saver_candidates(
     for entry in entries.flatten() {
         let path = entry.path();
         if is_reparse_or_symlink(&path) {
+            continue;
+        }
+        let path_str = path.to_string_lossy().to_string();
+        if crate::deep_clean::path_matches_protected(&path_str, protected_lower) {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
@@ -2278,15 +2516,15 @@ fn find_space_saver_candidates(
         };
 
         if meta.is_dir() {
-            if current_depth >= 1 && current_depth <= 3 {
-                let (dir_size, dir_files) = get_dir_size_and_count_shallow(&path, 3);
+            if current_depth <= 3 {
+                let (dir_size, dir_files) = get_dir_size_and_count_recursive(&path);
                 if dir_size >= 40 * 1024 * 1024 && dir_files > 3 {
                     let ratio_pct = 50u32;
                     let savings = (dir_size * ratio_pct as u64) / 100;
                     results.push(crate::models::SpaceSaverItem {
-                        id: format!("dir_{}", path.to_string_lossy()),
+                        id: format!("dir_{}", path_str),
                         name: name.clone(),
-                        path: path.to_string_lossy().to_string(),
+                        path: path_str,
                         is_dir: true,
                         original_size_bytes: dir_size,
                         estimated_compressed_bytes: dir_size - savings,
@@ -2300,7 +2538,7 @@ fn find_space_saver_candidates(
                 }
             }
 
-            find_space_saver_candidates(&path, max_depth, current_depth + 1, results);
+            find_space_saver_candidates(&path, max_depth, current_depth + 1, protected_lower, results);
         } else {
             let file_size = meta.len();
             if file_size >= 15 * 1024 * 1024 {
@@ -2353,7 +2591,11 @@ fn find_space_saver_candidates(
 }
 
 #[tauri::command]
-pub async fn space_saver_scan(drive: String) -> Result<crate::models::SpaceSaverResult, String> {
+pub async fn space_saver_scan(
+    drive: String,
+    protected_paths: Option<Vec<String>>,
+) -> Result<crate::models::SpaceSaverResult, String> {
+    let prot = crate::deep_clean::normalize_protected_rules(protected_paths);
     tauri::async_runtime::spawn_blocking(move || {
         let start_time = std::time::Instant::now();
         let drive_letter = drive.chars().next().unwrap_or('C').to_ascii_uppercase();
@@ -2379,7 +2621,7 @@ pub async fn space_saver_scan(drive: String) -> Result<crate::models::SpaceSaver
         let mut all_items = Vec::new();
         for (root, depth) in scan_roots {
             let mut root_items = Vec::new();
-            find_space_saver_candidates(&root, depth, 0, &mut root_items);
+            find_space_saver_candidates(&root, depth, 0, &prot, &mut root_items);
             all_items.extend(root_items);
         }
 
@@ -2541,8 +2783,8 @@ pub async fn space_saver_compress(
                         if options.remove_original {
                             if move_path_to_trash(path_str).is_ok() {
                                 recycled_paths.push(path_str.clone());
+                                freed_bytes += orig_sz.saturating_sub(zip_len);
                             }
-                            freed_bytes += orig_sz.saturating_sub(zip_len);
                         }
                     }
                 } else if options.mode == "compact" {
@@ -2570,7 +2812,13 @@ pub async fn space_saver_compress(
             let message = if processed_count == 0 {
                 format!("No items could be compressed using {}. Check folder permissions or if files are in use.", mode_label)
             } else if options.remove_original && options.mode == "zip" {
-                format!("Successfully created {} {} archive(s) and moved original files to Recycle Bin.", processed_count, mode_label)
+                if recycled_paths.len() == processed_count {
+                    format!("Successfully created {} {} archive(s) and moved originals to Recycle Bin.", processed_count, mode_label)
+                } else if recycled_paths.is_empty() {
+                    format!("Created {} {} archive(s), but original files could not be moved to Recycle Bin (in use or locked).", processed_count, mode_label)
+                } else {
+                    format!("Created {} {} archive(s); moved {} original(s) to Recycle Bin ({} locked/kept).", processed_count, mode_label, recycled_paths.len(), processed_count - recycled_paths.len())
+                }
             } else {
                 format!("Successfully processed {} item(s) using {}.", processed_count, mode_label)
             };

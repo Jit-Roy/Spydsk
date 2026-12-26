@@ -62,7 +62,9 @@ export const TitleBar: React.FC = () => {
     try {
       await invoke('window_maximize');
       const appWindow = getCurrentWindow();
-      setIsMaximized(await appWindow.isMaximized());
+      window.setTimeout(() => {
+        appWindow.isMaximized().then(setIsMaximized).catch(() => {});
+      }, 45);
     } catch (err) {
       console.error('Maximize failed:', err);
     }

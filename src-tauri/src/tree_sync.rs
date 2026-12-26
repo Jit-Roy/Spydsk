@@ -235,18 +235,22 @@ pub fn prune_paths_from_scan_state(
     }
 
     if !ext_deltas.is_empty() {
-        let total_f = state.total_bytes.max(1) as f64;
         for stat in &mut state.extension_stats {
             if let Some((b_sub, c_sub)) = ext_deltas.get(&stat.extension) {
                 stat.total_size = stat.total_size.saturating_sub(*b_sub);
                 stat.file_count = stat.file_count.saturating_sub(*c_sub);
             }
-            stat.percentage = (stat.total_size as f64 / total_f) * 100.0;
         }
         state.extension_stats.retain(|s| s.file_count > 0);
         state
             .extension_stats
             .sort_unstable_by_key(|s| std::cmp::Reverse(s.total_size));
+    }
+
+    // Recompute extension percentages even when pruned items had no file extension
+    let total_f = state.total_bytes.max(1) as f64;
+    for stat in &mut state.extension_stats {
+        stat.percentage = (stat.total_size as f64 / total_f) * 100.0;
     }
 
     if let Ok(mut cat_cache) = category_cache.write() {
@@ -342,6 +346,16 @@ fn insert_disk_subtree(
     let Ok(meta) = std::fs::symlink_metadata(disk_path) else {
         return (0, 0, 0);
     };
+    if meta.file_type().is_symlink() {
+        return (0, 0, 0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (meta.file_attributes() & 0x400) != 0 {
+            return (0, 0, 0);
+        }
+    }
 
     let full_str = disk_path.to_string_lossy().to_string();
     let norm = normalize_node_path(&full_str);
@@ -513,6 +527,84 @@ pub fn upsert_paths_into_scan_state(
         return None;
     }
 
+    let root_norm = normalize_node_path(&state.root_path);
+    if !root_norm.is_empty() && existing_targets.iter().any(|p| normalize_node_path(p) == root_norm) {
+        let root_id = state.root_id;
+        let root_path_buf = Path::new(&state.root_path).to_path_buf();
+        if root_id < state.nodes.len() && root_path_buf.exists() {
+            for idx in 0..state.nodes.len() {
+                if idx != root_id {
+                    state.nodes[idx].size = 0;
+                    state.nodes[idx].file_count = 0;
+                    state.nodes[idx].dir_count = 0;
+                    state.nodes[idx].children.clear();
+                    state.nodes[idx].name.clear();
+                    state.nodes[idx].path.clear();
+                    state.nodes[idx].extension = None;
+                }
+            }
+            state.nodes[root_id].children.clear();
+            state.nodes[root_id].size = 0;
+            state.nodes[root_id].file_count = 0;
+            state.nodes[root_id].dir_count = 0;
+            state.total_bytes = 0;
+            state.total_files = 0;
+            state.total_dirs = 0;
+            state.extension_stats.clear();
+
+            let mut path_to_id: HashMap<String, usize> = HashMap::new();
+            path_to_id.insert(root_norm, root_id);
+            let mut ext_additions: HashMap<String, (u64, usize)> = HashMap::new();
+
+            if let Ok(entries) = std::fs::read_dir(&root_path_buf) {
+                for entry in entries.flatten() {
+                    let child_path = entry.path();
+                    let (cb, cf, cd) = insert_disk_subtree(
+                        state,
+                        &mut path_to_id,
+                        &mut ext_additions,
+                        root_id,
+                        &child_path,
+                    );
+                    state.nodes[root_id].size = state.nodes[root_id].size.saturating_add(cb);
+                    state.nodes[root_id].file_count =
+                        state.nodes[root_id].file_count.saturating_add(cf as u32);
+                    state.nodes[root_id].dir_count =
+                        state.nodes[root_id].dir_count.saturating_add(cd as u32);
+                    state.total_bytes = state.total_bytes.saturating_add(cb);
+                    state.total_files = state.total_files.saturating_add(cf);
+                    state.total_dirs = state.total_dirs.saturating_add(cd);
+                }
+            }
+
+            let mut children = std::mem::take(&mut state.nodes[root_id].children);
+            children.sort_by(|&a, &b| state.nodes[b].size.cmp(&state.nodes[a].size));
+            state.nodes[root_id].children = children;
+
+            let total_f = state.total_bytes.max(1) as f64;
+            for (ext, (bytes, count)) in ext_additions {
+                let (cat, col) = get_category_and_color(&ext);
+                let pct = (bytes as f64 / total_f) * 100.0;
+                state.extension_stats.push(ExtensionStat {
+                    extension: ext,
+                    category: cat.to_string(),
+                    color: col.to_string(),
+                    total_size: bytes,
+                    file_count: count,
+                    percentage: pct,
+                });
+            }
+            state
+                .extension_stats
+                .sort_unstable_by_key(|s| std::cmp::Reverse(s.total_size));
+
+            if let Ok(mut cat_cache) = category_cache.write() {
+                cat_cache.clear();
+            }
+            return Some(build_summary(state));
+        }
+    }
+
     prune_paths_from_scan_state(state, category_cache, &existing_targets);
 
     let mut path_to_id: HashMap<String, usize> = HashMap::with_capacity(state.nodes.len());
@@ -597,6 +689,11 @@ pub fn upsert_paths_into_scan_state(
         state
             .extension_stats
             .sort_unstable_by_key(|s| std::cmp::Reverse(s.total_size));
+    } else {
+        let total_f = state.total_bytes.max(1) as f64;
+        for stat in &mut state.extension_stats {
+            stat.percentage = (stat.total_size as f64 / total_f) * 100.0;
+        }
     }
 
     if let Ok(mut cat_cache) = category_cache.write() {
@@ -857,19 +954,26 @@ fn run_windows_drive_watcher(
         let max_bytes = bytes_returned as usize;
         let mut offset = 0usize;
         let mut batch: Vec<String> = Vec::new();
+        let header_offset = std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName);
 
-        while offset + std::mem::size_of::<FILE_NOTIFY_INFORMATION>() <= max_bytes {
-            let info = unsafe { &*(buf_ptr.add(offset) as *const FILE_NOTIFY_INFORMATION) };
-            let action = info.Action;
+        while offset + header_offset <= max_bytes {
+            let base_ptr = unsafe { buf_ptr.add(offset) };
+            let next_entry_offset = unsafe { std::ptr::read_unaligned(base_ptr as *const u32) };
+            let action = unsafe { std::ptr::read_unaligned(base_ptr.add(4) as *const u32) };
+            let name_bytes =
+                unsafe { std::ptr::read_unaligned(base_ptr.add(8) as *const u32) } as usize;
 
             if action == FILE_ACTION_REMOVED || action == FILE_ACTION_RENAMED_OLD_NAME {
-                let name_bytes = info.FileNameLength as usize;
-                let header_offset = std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName);
-                if offset + header_offset + name_bytes <= max_bytes {
+                if name_bytes > 0 && offset + header_offset + name_bytes <= max_bytes {
                     let u16_len = name_bytes / 2;
-                    let name_slice =
-                        unsafe { std::slice::from_raw_parts(info.FileName.as_ptr(), u16_len) };
-                    if let Ok(rel) = String::from_utf16(name_slice) {
+                    let fn_ptr = unsafe { base_ptr.add(header_offset) };
+                    let mut u16_buf = Vec::with_capacity(u16_len);
+                    for i in 0..u16_len {
+                        u16_buf.push(unsafe {
+                            std::ptr::read_unaligned(fn_ptr.add(i * 2) as *const u16)
+                        });
+                    }
+                    if let Ok(rel) = String::from_utf16(&u16_buf) {
                         let rel_lower = rel.to_lowercase();
                         if !rel_lower.starts_with("$recycle.bin\\")
                             && !rel_lower.starts_with("system volume information\\")
@@ -885,10 +989,10 @@ fn run_windows_drive_watcher(
                 }
             }
 
-            if info.NextEntryOffset == 0 {
+            if next_entry_offset == 0 {
                 break;
             }
-            offset += info.NextEntryOffset as usize;
+            offset += next_entry_offset as usize;
         }
 
         if !batch.is_empty() {

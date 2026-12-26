@@ -157,6 +157,8 @@ export const App: React.FC = () => {
   const driveCacheRef = useRef<{ [key: string]: DriveUiSnapshot }>({});
   const selectedPathRef = useRef<string>(selectedPath);
   selectedPathRef.current = selectedPath;
+  const committedDriveKeyRef = useRef<string>('c:\\');
+  const driveSwitchSeqRef = useRef<number>(0);
 
   const createEmptyDriveSnapshot = (): DriveUiSnapshot => ({
     summary: null,
@@ -265,39 +267,33 @@ export const App: React.FC = () => {
     return next;
   };
 
-  const clearChildStateForMode = (mode: AppMode) => {
-    if (!['quick_clean', 'deep_clean', 'dev_clean', 'space_saver'].includes(mode)) return;
-    const removedChildPaths = new Set<string>();
-    for (const k of Object.keys(categoryChildren)) {
-      if (keyBelongsToMode(k, mode)) {
-        for (const c of categoryChildren[k] || []) {
-          removedChildPaths.add(c.path);
-        }
+  const childSelKey = (mode: AppMode, itemPath: string): string => `${mode}::${itemPath}`;
+
+  const omitChildModeEntries = (
+    map: { [k: string]: boolean },
+    mode: AppMode
+  ): { [k: string]: boolean } => {
+    const prefix = `${mode}::`;
+    const next: { [k: string]: boolean } = {};
+    for (const k of Object.keys(map)) {
+      if (!k.startsWith(prefix)) {
+        next[k] = map[k];
       }
     }
+    return next;
+  };
+
+  const clearChildStateForMode = useCallback((mode: AppMode) => {
+    if (!['quick_clean', 'deep_clean', 'dev_clean', 'space_saver'].includes(mode)) return;
     setExpandedCategories((prev) => omitModeEntries(prev, mode));
     setCategoryChildren((prev) => omitModeEntries(prev, mode));
     setLoadingChildren((prev) => omitModeEntries(prev, mode));
-    if (removedChildPaths.size > 0) {
-      setSelectedChildPaths((prev) => {
-        const next: { [p: string]: boolean } = {};
-        for (const p of Object.keys(prev)) {
-          if (!removedChildPaths.has(p)) next[p] = prev[p];
-        }
-        return next;
-      });
-      setExcludedChildPaths((prev) => {
-        const next: { [p: string]: boolean } = {};
-        for (const p of Object.keys(prev)) {
-          if (!removedChildPaths.has(p)) next[p] = prev[p];
-        }
-        return next;
-      });
-    }
-  };
+    setSelectedChildPaths((prev) => omitChildModeEntries(prev, mode));
+    setExcludedChildPaths((prev) => omitChildModeEntries(prev, mode));
+  }, []);
 
-  const runBrowserCacheScan = useCallback(async (retentionDays: number) => {
-    if (isScanningRef.current) return;
+  const runBrowserCacheScan = useCallback(async (retentionDays: number): Promise<boolean> => {
+    if (isScanningRef.current) return false;
     const seq = ++browserScanSeqRef.current;
     isScanningRef.current = true;
     setIsScanning(true);
@@ -309,15 +305,18 @@ export const App: React.FC = () => {
       const result: BrowserCacheScanResult = await invoke('browser_cache_scan', {
         retentionDays,
       });
-      if (seq !== browserScanSeqRef.current) return;
+      if (seq !== browserScanSeqRef.current) return false;
+      setBrowserRetentionDays(result.retention_days);
       setBrowserCacheResult(result);
       setSelectedBrowserTargets({});
       setSelectedBrowserOrigins({});
+      return true;
     } catch (err) {
       console.error('Browser cache scan error:', err);
       if (seq === browserScanSeqRef.current) {
         setBrowserPurgeMsg('Failed to scan browser caches.');
       }
+      return false;
     } finally {
       if (seq === browserScanSeqRef.current) {
         isScanningRef.current = false;
@@ -337,10 +336,17 @@ export const App: React.FC = () => {
     // Reset only the active mode's granular child expansion and selections
     clearChildStateForMode(activeMode);
 
+    if (activeMode === 'browser_cache') {
+      setBrowserPurgeMsg(null);
+      await runBrowserCacheScan(browserRetentionDays);
+      return;
+    }
+
+    isScanningRef.current = true;
+    setIsScanning(true);
+    setScanningScope({ mode: activeMode, driveKey: scanKey });
+
     if (activeMode === 'explorer') {
-      isScanningRef.current = true;
-      setIsScanning(true);
-      setScanningScope({ mode: 'explorer', driveKey: scanKey });
       setProgress(null);
       setSummary(null);
       setSelectedCategory('All');
@@ -366,14 +372,24 @@ export const App: React.FC = () => {
         setScanningScope(null);
       }
     } else if (activeMode === 'quick_clean') {
-      setIsScanning(true);
-      setScanningScope({ mode: 'quick_clean', driveKey: scanKey });
       setPurgeSuccessMsg(null);
       try {
-        const result: QuickCleanResult = await invoke('quick_clean_scan', { drive: scanPath });
+        const result: QuickCleanResult = await invoke('quick_clean_scan', {
+          drive: scanPath,
+          protectedPaths: settings.protectedPaths,
+        });
+        const snap = driveCacheRef.current[scanKey] || createEmptyDriveSnapshot();
         commitDrivePatch(
           scanKey,
-          { quickCleanResult: result, selectedCleanCategories: {} },
+          {
+            quickCleanResult: result,
+            selectedCleanCategories: {},
+            purgeSuccessMsg: null,
+            expandedCategories: omitModeEntries(snap.expandedCategories, 'quick_clean'),
+            categoryChildren: omitModeEntries(snap.categoryChildren, 'quick_clean'),
+            selectedChildPaths: omitChildModeEntries(snap.selectedChildPaths, 'quick_clean'),
+            excludedChildPaths: omitChildModeEntries(snap.excludedChildPaths, 'quick_clean'),
+          },
           () => {
             setQuickCleanResult(result);
             setSelectedCleanCategories({});
@@ -385,24 +401,29 @@ export const App: React.FC = () => {
           setPurgeSuccessMsg(`Scan failed: ${String(err)}`);
         });
       } finally {
+        isScanningRef.current = false;
         setIsScanning(false);
         setScanningScope(null);
       }
-    } else if (activeMode === 'browser_cache') {
-      setBrowserPurgeMsg(null);
-      await runBrowserCacheScan(browserRetentionDays);
     } else if (activeMode === 'deep_clean') {
-      setIsScanning(true);
-      setScanningScope({ mode: 'deep_clean', driveKey: scanKey });
       setDeepPurgeSuccessMsg(null);
       try {
         const result: QuickCleanResult = await invoke('deep_clean_scan', {
           drive: scanPath,
           protectedPaths: settings.protectedPaths,
         });
+        const snap = driveCacheRef.current[scanKey] || createEmptyDriveSnapshot();
         commitDrivePatch(
           scanKey,
-          { deepCleanResult: result, selectedDeepCleanCategories: {} },
+          {
+            deepCleanResult: result,
+            selectedDeepCleanCategories: {},
+            deepPurgeSuccessMsg: null,
+            expandedCategories: omitModeEntries(snap.expandedCategories, 'deep_clean'),
+            categoryChildren: omitModeEntries(snap.categoryChildren, 'deep_clean'),
+            selectedChildPaths: omitChildModeEntries(snap.selectedChildPaths, 'deep_clean'),
+            excludedChildPaths: omitChildModeEntries(snap.excludedChildPaths, 'deep_clean'),
+          },
           () => {
             setDeepCleanResult(result);
             setSelectedDeepCleanCategories({});
@@ -414,18 +435,29 @@ export const App: React.FC = () => {
           setDeepPurgeSuccessMsg(`Scan failed: ${String(err)}`);
         });
       } finally {
+        isScanningRef.current = false;
         setIsScanning(false);
         setScanningScope(null);
       }
     } else if (activeMode === 'dev_clean') {
-      setIsScanning(true);
-      setScanningScope({ mode: 'dev_clean', driveKey: scanKey });
       setDevPurgeSuccessMsg(null);
       try {
-        const result: DevCleanResult = await invoke('dev_clean_scan', { drive: scanPath });
+        const result: DevCleanResult = await invoke('dev_clean_scan', {
+          drive: scanPath,
+          protectedPaths: settings.protectedPaths,
+        });
+        const snap = driveCacheRef.current[scanKey] || createEmptyDriveSnapshot();
         commitDrivePatch(
           scanKey,
-          { devCleanResult: result, selectedDevItems: {} },
+          {
+            devCleanResult: result,
+            selectedDevItems: {},
+            devPurgeSuccessMsg: null,
+            expandedCategories: omitModeEntries(snap.expandedCategories, 'dev_clean'),
+            categoryChildren: omitModeEntries(snap.categoryChildren, 'dev_clean'),
+            selectedChildPaths: omitChildModeEntries(snap.selectedChildPaths, 'dev_clean'),
+            excludedChildPaths: omitChildModeEntries(snap.excludedChildPaths, 'dev_clean'),
+          },
           () => {
             setDevCleanResult(result);
             setSelectedDevItems({});
@@ -437,18 +469,20 @@ export const App: React.FC = () => {
           setDevPurgeSuccessMsg(`Scan failed: ${String(err)}`);
         });
       } finally {
+        isScanningRef.current = false;
         setIsScanning(false);
         setScanningScope(null);
       }
     } else if (activeMode === 'duplicates') {
-      setIsScanning(true);
-      setScanningScope({ mode: 'duplicates', driveKey: scanKey });
       setDupPurgeSuccessMsg(null);
       try {
-        const result: DuplicateFinderResult = await invoke('duplicate_scan', { drive: scanPath });
+        const result: DuplicateFinderResult = await invoke('duplicate_scan', {
+          drive: scanPath,
+          protectedPaths: settings.protectedPaths,
+        });
         commitDrivePatch(
           scanKey,
-          { duplicateResult: result, selectedDuplicateFiles: {} },
+          { duplicateResult: result, selectedDuplicateFiles: {}, dupPurgeSuccessMsg: null },
           () => {
             setDuplicateResult(result);
             setSelectedDuplicateFiles({});
@@ -460,18 +494,27 @@ export const App: React.FC = () => {
           setDupPurgeSuccessMsg(`Scan failed: ${String(err)}`);
         });
       } finally {
+        isScanningRef.current = false;
         setIsScanning(false);
         setScanningScope(null);
       }
     } else if (activeMode === 'space_saver') {
-      setIsScanning(true);
-      setScanningScope({ mode: 'space_saver', driveKey: scanKey });
       setCompressSuccessMsg(null);
       try {
-        const result: SpaceSaverResult = await invoke('space_saver_scan', { drive: scanPath });
+        const result: SpaceSaverResult = await invoke('space_saver_scan', {
+          drive: scanPath,
+          protectedPaths: settings.protectedPaths,
+        });
+        const snap = driveCacheRef.current[scanKey] || createEmptyDriveSnapshot();
         commitDrivePatch(
           scanKey,
-          { spaceSaverResult: result, selectedSpaceSaverItems: {} },
+          {
+            spaceSaverResult: result,
+            selectedSpaceSaverItems: {},
+            compressSuccessMsg: null,
+            expandedCategories: omitModeEntries(snap.expandedCategories, 'space_saver'),
+            categoryChildren: omitModeEntries(snap.categoryChildren, 'space_saver'),
+          },
           () => {
             setSpaceSaverResult(result);
             setSelectedSpaceSaverItems({});
@@ -483,11 +526,79 @@ export const App: React.FC = () => {
           setCompressSuccessMsg(`Scan failed: ${String(err)}`);
         });
       } finally {
+        isScanningRef.current = false;
         setIsScanning(false);
         setScanningScope(null);
       }
+    } else {
+      isScanningRef.current = false;
+      setIsScanning(false);
+      setScanningScope(null);
     }
-  }, [isScanning, selectedPath, activeMode, settings.skipJunctions, settings.minFileSizeKb, settings.protectedPaths, browserRetentionDays, runBrowserCacheScan]);
+  }, [
+    selectedPath,
+    activeMode,
+    settings.skipJunctions,
+    settings.minFileSizeKb,
+    settings.protectedPaths,
+    browserRetentionDays,
+    runBrowserCacheScan,
+    clearChildStateForMode,
+  ]);
+
+  const applyDriveSnapshotToState = useCallback(
+    (driveKey: string, cached: DriveUiSnapshot | undefined, backendSummary: ScanSummary | null) => {
+      committedDriveKeyRef.current = driveKey;
+      if (cached) {
+        setSummary(cached.summary ?? backendSummary);
+        setSelectedCategory(cached.selectedCategory);
+        setQuickCleanResult(cached.quickCleanResult);
+        setSelectedCleanCategories(cached.selectedCleanCategories);
+        setPurgeSuccessMsg(cached.purgeSuccessMsg);
+        setDeepCleanResult(cached.deepCleanResult);
+        setSelectedDeepCleanCategories(cached.selectedDeepCleanCategories);
+        setDeepPurgeSuccessMsg(cached.deepPurgeSuccessMsg);
+        setDevCleanResult(cached.devCleanResult);
+        setSelectedDevItems(cached.selectedDevItems);
+        setDevPurgeSuccessMsg(cached.devPurgeSuccessMsg);
+        setDuplicateResult(cached.duplicateResult);
+        setSelectedDuplicateFiles(cached.selectedDuplicateFiles);
+        setDupPurgeSuccessMsg(cached.dupPurgeSuccessMsg);
+        setCollapsedDupGroups(cached.collapsedDupGroups);
+        setSpaceSaverResult(cached.spaceSaverResult);
+        setSelectedSpaceSaverItems(cached.selectedSpaceSaverItems);
+        setCompressSuccessMsg(cached.compressSuccessMsg);
+        setExpandedCategories(cached.expandedCategories);
+        setCategoryChildren(cached.categoryChildren);
+        setSelectedChildPaths(cached.selectedChildPaths);
+        setExcludedChildPaths(cached.excludedChildPaths);
+      } else {
+        setSummary(backendSummary);
+        setSelectedCategory('All');
+        setQuickCleanResult(null);
+        setSelectedCleanCategories({});
+        setPurgeSuccessMsg(null);
+        setDeepCleanResult(null);
+        setSelectedDeepCleanCategories({});
+        setDeepPurgeSuccessMsg(null);
+        setDevCleanResult(null);
+        setSelectedDevItems({});
+        setDevPurgeSuccessMsg(null);
+        setDuplicateResult(null);
+        setSelectedDuplicateFiles({});
+        setDupPurgeSuccessMsg(null);
+        setCollapsedDupGroups({});
+        setSpaceSaverResult(null);
+        setSelectedSpaceSaverItems({});
+        setCompressSuccessMsg(null);
+        setExpandedCategories({});
+        setCategoryChildren({});
+        setSelectedChildPaths({});
+        setExcludedChildPaths({});
+      }
+    },
+    []
+  );
 
   const refreshDrives = useCallback(async () => {
     try {
@@ -499,16 +610,29 @@ export const App: React.FC = () => {
           (d) => normalizeDriveKey(d.mount_point) === normalizeDriveKey(selectedPathRef.current)
         )
       ) {
+        const prevKey = committedDriveKeyRef.current;
+        if (prevKey) {
+          delete driveCacheRef.current[prevKey];
+        }
         const fallback = detectedDrives[0].mount_point;
+        const fallbackKey = normalizeDriveKey(fallback);
+        const seq = ++driveSwitchSeqRef.current;
         setSelectedPath(fallback);
         selectedPathRef.current = fallback;
-        await invoke('switch_active_drive', { drive: fallback }).catch(() => {});
-        setDriveSyncKey(fallback);
+        setProgress(null);
+        setLoadingChildren({});
+        const backendSummary = await invoke<ScanSummary | null>('switch_active_drive', {
+          drive: fallback,
+        }).catch(() => null);
+        if (seq === driveSwitchSeqRef.current) {
+          applyDriveSnapshotToState(fallbackKey, driveCacheRef.current[fallbackKey], backendSummary);
+          setDriveSyncKey(fallback);
+        }
       }
     } catch (err) {
       console.error('Failed to refresh drives', err);
     }
-  }, []);
+  }, [applyDriveSnapshotToState]);
 
   // Load drives on mount (runs strictly once)
   useEffect(() => {
@@ -524,6 +648,7 @@ export const App: React.FC = () => {
 
         if (detectedDrives.length > 0) {
           const initialDrive = detectedDrives[0].mount_point;
+          committedDriveKeyRef.current = normalizeDriveKey(initialDrive);
           setSelectedPath(initialDrive);
           selectedPathRef.current = initialDrive;
           await invoke('switch_active_drive', { drive: initialDrive }).catch(() => {});
@@ -574,12 +699,17 @@ export const App: React.FC = () => {
   }, [refreshDrives]);
 
   // Expand/collapse category to view child files/subfolders
-  const toggleExpandCategory = async (key: string, path: string, deepCategoryId?: string) => {
+  const toggleExpandCategory = async (
+    key: string,
+    path: string,
+    deepCategoryId?: string,
+    paths?: string[]
+  ) => {
     const originDrive = selectedPath;
     const originKey = normalizeDriveKey(originDrive);
     const nextState = !expandedCategories[key];
     setExpandedCategories((prev) => ({ ...prev, [key]: nextState }));
-    if (nextState && !categoryChildren[key] && (path || deepCategoryId)) {
+    if (nextState && !categoryChildren[key] && (path || (paths && paths.length > 0) || deepCategoryId)) {
       setLoadingChildren((prev) => ({ ...prev, [key]: true }));
       try {
         const children: CategoryChildItem[] = deepCategoryId
@@ -589,7 +719,10 @@ export const App: React.FC = () => {
             })
           : key === 'browser_cache'
             ? await invoke('list_quick_clean_browser_cache_children')
-            : await invoke('list_category_children', { path });
+            : await invoke('list_category_children', {
+                path,
+                paths: paths && paths.length > 0 ? paths : undefined,
+              });
         if (normalizeDriveKey(selectedPathRef.current) !== originKey) {
           return;
         }
@@ -609,6 +742,7 @@ export const App: React.FC = () => {
 
   // Shared parent/child selection helpers across Quick Clean, Deep Clean, and Dev Cleaner
   const toggleCategoryWithChildren = (
+    mode: AppMode,
     selectionMap: { [key: string]: boolean },
     setSelectionMap: React.Dispatch<React.SetStateAction<{ [key: string]: boolean }>>,
     selectKey: string,
@@ -623,27 +757,29 @@ export const App: React.FC = () => {
     if (children.length > 0) {
       setExcludedChildPaths((prev) => {
         const next = { ...prev };
-        children.forEach((c) => delete next[c.path]);
+        children.forEach((c) => delete next[childSelKey(mode, c.path)]);
         return next;
       });
       setSelectedChildPaths((prev) => {
         const next = { ...prev };
-        children.forEach((c) => delete next[c.path]);
+        children.forEach((c) => delete next[childSelKey(mode, c.path)]);
         return next;
       });
     }
   };
 
-  const toggleChildSelection = (isParentSelected: boolean, child: CategoryChildItem) => {
+  const toggleChildSelection = (mode: AppMode, isParentSelected: boolean, child: CategoryChildItem) => {
+    if (isPathProtected(child.path)) return;
+    const key = childSelKey(mode, child.path);
     if (isParentSelected) {
       setExcludedChildPaths((prev) => ({
         ...prev,
-        [child.path]: !prev[child.path],
+        [key]: !prev[key],
       }));
     } else {
       setSelectedChildPaths((prev) => ({
         ...prev,
-        [child.path]: !prev[child.path],
+        [key]: !prev[key],
       }));
     }
   };
@@ -657,21 +793,23 @@ export const App: React.FC = () => {
     setPurgeSuccessMsg(null);
     try {
       const fullCategoryIds: string[] = [];
+      const excludedPathsForPurge: string[] = [];
       const specificPathsToPurge: string[] = [];
 
       quickCleanResult.categories.forEach((cat) => {
+        if (isPathProtected(cat.path)) return;
         const isParentSelected = !!selectedCleanCategories[cat.id];
         const children = categoryChildren[cat.id] || [];
 
         if (isParentSelected) {
-          const excluded = children.filter((c) => excludedChildPaths[c.path]);
-          if (excluded.length === 0) {
-            fullCategoryIds.push(cat.id);
-          } else {
-            children.filter((c) => !excludedChildPaths[c.path]).forEach((c) => specificPathsToPurge.push(c.path));
-          }
+          fullCategoryIds.push(cat.id);
+          children
+            .filter((c) => excludedChildPaths[childSelKey('quick_clean', c.path)])
+            .forEach((c) => excludedPathsForPurge.push(c.path));
         } else {
-          children.filter((c) => selectedChildPaths[c.path]).forEach((c) => specificPathsToPurge.push(c.path));
+          children
+            .filter((c) => selectedChildPaths[childSelKey('quick_clean', c.path)] && !isPathProtected(c.path))
+            .forEach((c) => specificPathsToPurge.push(c.path));
         }
       });
 
@@ -684,6 +822,8 @@ export const App: React.FC = () => {
         const [freedBytes, removedFiles]: [number, number] = await invoke('quick_clean_purge', {
           drive: originDrive,
           categoryIds: fullCategoryIds,
+          excludedPaths: excludedPathsForPurge,
+          protectedPaths: settings.protectedPaths,
         });
         totalFreed += freedBytes;
         totalFiles += removedFiles;
@@ -692,6 +832,7 @@ export const App: React.FC = () => {
       if (specificPathsToPurge.length > 0) {
         const [freedBytes, removedFiles]: [number, number] = await invoke('purge_specific_paths', {
           paths: specificPathsToPurge,
+          protectedPaths: settings.protectedPaths,
         });
         totalFreed += freedBytes;
         totalFiles += removedFiles;
@@ -702,18 +843,21 @@ export const App: React.FC = () => {
           ? 'No files were removed — selected items may be locked or require administrator permissions.'
           : `Successfully cleaned ${formatBytes(totalFreed)} across ${totalFiles.toLocaleString()} files!`;
 
-      const refreshed: QuickCleanResult = await invoke('quick_clean_scan', { drive: originDrive });
+      const refreshed: QuickCleanResult = await invoke('quick_clean_scan', {
+        drive: originDrive,
+        protectedPaths: settings.protectedPaths,
+      });
       const existingSnap = driveCacheRef.current[originKey] || createEmptyDriveSnapshot();
-      const nextExpanded = omitModeEntries(existingSnap.expandedCategories, 'quick_clean');
-      const nextChildren = omitModeEntries(existingSnap.categoryChildren, 'quick_clean');
       commitDrivePatch(
         originKey,
         {
           purgeSuccessMsg: msg,
           quickCleanResult: refreshed,
           selectedCleanCategories: {},
-          expandedCategories: nextExpanded,
-          categoryChildren: nextChildren,
+          expandedCategories: omitModeEntries(existingSnap.expandedCategories, 'quick_clean'),
+          categoryChildren: omitModeEntries(existingSnap.categoryChildren, 'quick_clean'),
+          selectedChildPaths: omitChildModeEntries(existingSnap.selectedChildPaths, 'quick_clean'),
+          excludedChildPaths: omitChildModeEntries(existingSnap.excludedChildPaths, 'quick_clean'),
         },
         () => {
           setPurgeSuccessMsg(msg);
@@ -741,6 +885,7 @@ export const App: React.FC = () => {
     setDeepPurgeSuccessMsg(null);
     try {
       const fullCategoryIds: string[] = [];
+      const excludedPathsForPurge: string[] = [];
       const specificPathsToPurge: string[] = [];
 
       deepCleanResult.categories.forEach((cat) => {
@@ -748,14 +893,14 @@ export const App: React.FC = () => {
         const children = categoryChildren[`deep_${cat.id}`] || [];
 
         if (isParentSelected) {
-          const excluded = children.filter((c) => excludedChildPaths[c.path]);
-          if (excluded.length === 0) {
-            fullCategoryIds.push(cat.id);
-          } else {
-            children.filter((c) => !excludedChildPaths[c.path]).forEach((c) => specificPathsToPurge.push(c.path));
-          }
+          fullCategoryIds.push(cat.id);
+          children
+            .filter((c) => excludedChildPaths[childSelKey('deep_clean', c.path)])
+            .forEach((c) => excludedPathsForPurge.push(c.path));
         } else {
-          children.filter((c) => selectedChildPaths[c.path]).forEach((c) => specificPathsToPurge.push(c.path));
+          children
+            .filter((c) => selectedChildPaths[childSelKey('deep_clean', c.path)] && !isPathProtected(c.path))
+            .forEach((c) => specificPathsToPurge.push(c.path));
         }
       });
 
@@ -768,6 +913,8 @@ export const App: React.FC = () => {
         const [freedBytes, removedFiles]: [number, number] = await invoke('deep_clean_purge', {
           drive: originDrive,
           categoryIds: fullCategoryIds,
+          excludedPaths: excludedPathsForPurge,
+          protectedPaths: settings.protectedPaths,
         });
         totalFreed += freedBytes;
         totalFiles += removedFiles;
@@ -776,6 +923,7 @@ export const App: React.FC = () => {
       if (specificPathsToPurge.length > 0) {
         const [freedBytes, removedFiles]: [number, number] = await invoke('purge_specific_paths', {
           paths: specificPathsToPurge,
+          protectedPaths: settings.protectedPaths,
         });
         totalFreed += freedBytes;
         totalFiles += removedFiles;
@@ -791,16 +939,16 @@ export const App: React.FC = () => {
         protectedPaths: settings.protectedPaths,
       });
       const existingSnap = driveCacheRef.current[originKey] || createEmptyDriveSnapshot();
-      const nextExpanded = omitModeEntries(existingSnap.expandedCategories, 'deep_clean');
-      const nextChildren = omitModeEntries(existingSnap.categoryChildren, 'deep_clean');
       commitDrivePatch(
         originKey,
         {
           deepPurgeSuccessMsg: msg,
           deepCleanResult: refreshed,
           selectedDeepCleanCategories: {},
-          expandedCategories: nextExpanded,
-          categoryChildren: nextChildren,
+          expandedCategories: omitModeEntries(existingSnap.expandedCategories, 'deep_clean'),
+          categoryChildren: omitModeEntries(existingSnap.categoryChildren, 'deep_clean'),
+          selectedChildPaths: omitChildModeEntries(existingSnap.selectedChildPaths, 'deep_clean'),
+          excludedChildPaths: omitChildModeEntries(existingSnap.excludedChildPaths, 'deep_clean'),
         },
         () => {
           setDeepPurgeSuccessMsg(msg);
@@ -830,21 +978,23 @@ export const App: React.FC = () => {
     setDevPurgeSuccessMsg(null);
     try {
       const fullPaths: string[] = [];
+      const excludedPathsForPurge: string[] = [];
       const specificPathsToPurge: string[] = [];
 
       devCleanResult.items.forEach((item) => {
+        if (isPathProtected(item.path)) return;
         const isParentSelected = !!selectedDevItems[item.path];
         const children = categoryChildren[item.id] || [];
 
         if (isParentSelected) {
-          const excluded = children.filter((c) => excludedChildPaths[c.path]);
-          if (excluded.length === 0) {
-            fullPaths.push(item.path);
-          } else {
-            children.filter((c) => !excludedChildPaths[c.path]).forEach((c) => specificPathsToPurge.push(c.path));
-          }
+          fullPaths.push(item.path);
+          children
+            .filter((c) => excludedChildPaths[childSelKey('dev_clean', c.path)])
+            .forEach((c) => excludedPathsForPurge.push(c.path));
         } else {
-          children.filter((c) => selectedChildPaths[c.path]).forEach((c) => specificPathsToPurge.push(c.path));
+          children
+            .filter((c) => selectedChildPaths[childSelKey('dev_clean', c.path)] && !isPathProtected(c.path))
+            .forEach((c) => specificPathsToPurge.push(c.path));
         }
       });
 
@@ -856,6 +1006,8 @@ export const App: React.FC = () => {
       if (fullPaths.length > 0) {
         const [freedBytes, removedFiles]: [number, number] = await invoke('dev_clean_purge', {
           itemPaths: fullPaths,
+          excludedPaths: excludedPathsForPurge,
+          protectedPaths: settings.protectedPaths,
         });
         totalFreed += freedBytes;
         totalFiles += removedFiles;
@@ -864,6 +1016,7 @@ export const App: React.FC = () => {
       if (specificPathsToPurge.length > 0) {
         const [freedBytes, removedFiles]: [number, number] = await invoke('purge_specific_paths', {
           paths: specificPathsToPurge,
+          protectedPaths: settings.protectedPaths,
         });
         totalFreed += freedBytes;
         totalFiles += removedFiles;
@@ -874,18 +1027,21 @@ export const App: React.FC = () => {
           ? 'No files were removed — selected items may be locked or in use by an editor.'
           : `Successfully purged ${formatBytes(totalFreed)} across ${totalFiles.toLocaleString()} build files!`;
 
-      const refreshed: DevCleanResult = await invoke('dev_clean_scan', { drive: originDrive });
+      const refreshed: DevCleanResult = await invoke('dev_clean_scan', {
+        drive: originDrive,
+        protectedPaths: settings.protectedPaths,
+      });
       const existingSnap = driveCacheRef.current[originKey] || createEmptyDriveSnapshot();
-      const nextExpanded = omitModeEntries(existingSnap.expandedCategories, 'dev_clean');
-      const nextChildren = omitModeEntries(existingSnap.categoryChildren, 'dev_clean');
       commitDrivePatch(
         originKey,
         {
           devPurgeSuccessMsg: msg,
           devCleanResult: refreshed,
           selectedDevItems: {},
-          expandedCategories: nextExpanded,
-          categoryChildren: nextChildren,
+          expandedCategories: omitModeEntries(existingSnap.expandedCategories, 'dev_clean'),
+          categoryChildren: omitModeEntries(existingSnap.categoryChildren, 'dev_clean'),
+          selectedChildPaths: omitChildModeEntries(existingSnap.selectedChildPaths, 'dev_clean'),
+          excludedChildPaths: omitChildModeEntries(existingSnap.excludedChildPaths, 'dev_clean'),
         },
         () => {
           setDevPurgeSuccessMsg(msg);
@@ -914,7 +1070,9 @@ export const App: React.FC = () => {
     setIsDupPurging(true);
     setDupPurgeSuccessMsg(null);
     try {
-      const activePaths = Object.keys(selectedDuplicateFiles).filter((k) => selectedDuplicateFiles[k]);
+      const activePaths = Object.keys(selectedDuplicateFiles).filter(
+        (k) => selectedDuplicateFiles[k] && !isPathProtected(k)
+      );
       if (activePaths.length === 0) return;
 
       const [freedBytes, removedFiles]: [number, number] = await invoke('duplicate_purge', {
@@ -926,7 +1084,10 @@ export const App: React.FC = () => {
           ? 'No files were moved to Recycle Bin — selected duplicates may be locked or missing.'
           : `Moved ${removedFiles.toLocaleString()} duplicate files (${formatBytes(freedBytes)}) to Recycle Bin!`;
 
-      const refreshed: DuplicateFinderResult = await invoke('duplicate_scan', { drive: originDrive });
+      const refreshed: DuplicateFinderResult = await invoke('duplicate_scan', {
+        drive: originDrive,
+        protectedPaths: settings.protectedPaths,
+      });
       commitDrivePatch(
         originKey,
         {
@@ -1010,39 +1171,43 @@ export const App: React.FC = () => {
   }, []);
 
   const handleSelectDrive = async (drivePath: string) => {
-    const prevKey = normalizeDriveKey(selectedPathRef.current);
     const nextKey = normalizeDriveKey(drivePath);
+    const activeTargetKey = normalizeDriveKey(selectedPathRef.current);
 
-    if (prevKey === nextKey) {
+    if (activeTargetKey === nextKey && committedDriveKeyRef.current === nextKey) {
       return;
     }
 
-    // Persist current drive's UI scan & cleaner state before switching
-    driveCacheRef.current[prevKey] = {
-      summary,
-      selectedCategory,
-      quickCleanResult,
-      selectedCleanCategories,
-      purgeSuccessMsg,
-      deepCleanResult,
-      selectedDeepCleanCategories,
-      deepPurgeSuccessMsg,
-      devCleanResult,
-      selectedDevItems,
-      devPurgeSuccessMsg,
-      duplicateResult,
-      selectedDuplicateFiles,
-      dupPurgeSuccessMsg,
-      collapsedDupGroups,
-      spaceSaverResult,
-      selectedSpaceSaverItems,
-      compressSuccessMsg,
-      expandedCategories,
-      categoryChildren,
-      selectedChildPaths,
-      excludedChildPaths,
-    };
+    // Only write React state into the drive whose snapshot currently occupies React state
+    const committedKey = committedDriveKeyRef.current;
+    if (committedKey) {
+      driveCacheRef.current[committedKey] = {
+        summary,
+        selectedCategory,
+        quickCleanResult,
+        selectedCleanCategories,
+        purgeSuccessMsg,
+        deepCleanResult,
+        selectedDeepCleanCategories,
+        deepPurgeSuccessMsg,
+        devCleanResult,
+        selectedDevItems,
+        devPurgeSuccessMsg,
+        duplicateResult,
+        selectedDuplicateFiles,
+        dupPurgeSuccessMsg,
+        collapsedDupGroups,
+        spaceSaverResult,
+        selectedSpaceSaverItems,
+        compressSuccessMsg,
+        expandedCategories,
+        categoryChildren,
+        selectedChildPaths,
+        excludedChildPaths,
+      };
+    }
 
+    const seq = ++driveSwitchSeqRef.current;
     const cached = driveCacheRef.current[nextKey];
     setSelectedPath(drivePath);
     selectedPathRef.current = drivePath;
@@ -1053,57 +1218,11 @@ export const App: React.FC = () => {
       const backendSummary = await invoke<ScanSummary | null>('switch_active_drive', {
         drive: drivePath,
       });
-      if (normalizeDriveKey(selectedPathRef.current) !== nextKey) {
+      if (seq !== driveSwitchSeqRef.current || normalizeDriveKey(selectedPathRef.current) !== nextKey) {
         return;
       }
 
-      if (cached) {
-        setSummary(cached.summary ?? backendSummary);
-        setSelectedCategory(cached.selectedCategory);
-        setQuickCleanResult(cached.quickCleanResult);
-        setSelectedCleanCategories(cached.selectedCleanCategories);
-        setPurgeSuccessMsg(cached.purgeSuccessMsg);
-        setDeepCleanResult(cached.deepCleanResult);
-        setSelectedDeepCleanCategories(cached.selectedDeepCleanCategories);
-        setDeepPurgeSuccessMsg(cached.deepPurgeSuccessMsg);
-        setDevCleanResult(cached.devCleanResult);
-        setSelectedDevItems(cached.selectedDevItems);
-        setDevPurgeSuccessMsg(cached.devPurgeSuccessMsg);
-        setDuplicateResult(cached.duplicateResult);
-        setSelectedDuplicateFiles(cached.selectedDuplicateFiles);
-        setDupPurgeSuccessMsg(cached.dupPurgeSuccessMsg);
-        setCollapsedDupGroups(cached.collapsedDupGroups);
-        setSpaceSaverResult(cached.spaceSaverResult);
-        setSelectedSpaceSaverItems(cached.selectedSpaceSaverItems);
-        setCompressSuccessMsg(cached.compressSuccessMsg);
-        setExpandedCategories(cached.expandedCategories);
-        setCategoryChildren(cached.categoryChildren);
-        setSelectedChildPaths(cached.selectedChildPaths);
-        setExcludedChildPaths(cached.excludedChildPaths);
-      } else {
-        setSummary(backendSummary);
-        setSelectedCategory('All');
-        setQuickCleanResult(null);
-        setSelectedCleanCategories({});
-        setPurgeSuccessMsg(null);
-        setDeepCleanResult(null);
-        setSelectedDeepCleanCategories({});
-        setDeepPurgeSuccessMsg(null);
-        setDevCleanResult(null);
-        setSelectedDevItems({});
-        setDevPurgeSuccessMsg(null);
-        setDuplicateResult(null);
-        setSelectedDuplicateFiles({});
-        setDupPurgeSuccessMsg(null);
-        setCollapsedDupGroups({});
-        setSpaceSaverResult(null);
-        setSelectedSpaceSaverItems({});
-        setCompressSuccessMsg(null);
-        setExpandedCategories({});
-        setCategoryChildren({});
-        setSelectedChildPaths({});
-        setExcludedChildPaths({});
-      }
+      applyDriveSnapshotToState(nextKey, cached, backendSummary);
       setDriveSyncKey(drivePath);
     } catch (err) {
       console.error('Failed to switch active drive cache:', err);
@@ -1119,14 +1238,15 @@ export const App: React.FC = () => {
   // Compute total selected size for Quick Clean (including granular child selection)
   const totalSelectedCleanSize = quickCleanResult
     ? quickCleanResult.categories.reduce((sum, cat) => {
+        if (isPathProtected(cat.path)) return sum;
         if (selectedCleanCategories[cat.id]) {
           const excludedBytes = (categoryChildren[cat.id] || [])
-            .filter((c) => excludedChildPaths[c.path])
+            .filter((c) => excludedChildPaths[childSelKey('quick_clean', c.path)])
             .reduce((cSum, c) => cSum + c.size_bytes, 0);
           return sum + Math.max(0, cat.size_bytes - excludedBytes);
         } else {
           const childBytes = (categoryChildren[cat.id] || [])
-            .filter((c) => selectedChildPaths[c.path])
+            .filter((c) => selectedChildPaths[childSelKey('quick_clean', c.path)] && !isPathProtected(c.path))
             .reduce((cSum, c) => cSum + c.size_bytes, 0);
           return sum + childBytes;
         }
@@ -1139,12 +1259,12 @@ export const App: React.FC = () => {
         const children = categoryChildren[`deep_${cat.id}`] || [];
         if (selectedDeepCleanCategories[cat.id]) {
           const excludedBytes = children
-            .filter((c) => excludedChildPaths[c.path])
+            .filter((c) => excludedChildPaths[childSelKey('deep_clean', c.path)])
             .reduce((cSum, c) => cSum + c.size_bytes, 0);
           return sum + Math.max(0, cat.size_bytes - excludedBytes);
         } else {
           const childBytes = children
-            .filter((c) => selectedChildPaths[c.path])
+            .filter((c) => selectedChildPaths[childSelKey('deep_clean', c.path)] && !isPathProtected(c.path))
             .reduce((cSum, c) => cSum + c.size_bytes, 0);
           return sum + childBytes;
         }
@@ -1154,14 +1274,15 @@ export const App: React.FC = () => {
   // Compute total selected size for Dev Cleaner
   const totalSelectedDevSize = devCleanResult
     ? devCleanResult.items.reduce((sum, item) => {
+        if (isPathProtected(item.path)) return sum;
         if (selectedDevItems[item.path]) {
           const excludedBytes = (categoryChildren[item.id] || [])
-            .filter((c) => excludedChildPaths[c.path])
+            .filter((c) => excludedChildPaths[childSelKey('dev_clean', c.path)])
             .reduce((cSum, c) => cSum + c.size_bytes, 0);
           return sum + Math.max(0, item.size_bytes - excludedBytes);
         } else {
           const childBytes = (categoryChildren[item.id] || [])
-            .filter((c) => selectedChildPaths[c.path])
+            .filter((c) => selectedChildPaths[childSelKey('dev_clean', c.path)] && !isPathProtected(c.path))
             .reduce((cSum, c) => cSum + c.size_bytes, 0);
           return sum + childBytes;
         }
@@ -1172,7 +1293,7 @@ export const App: React.FC = () => {
   const totalSelectedDuplicateSize = duplicateResult
     ? duplicateResult.groups.reduce((sum, group) => {
         const groupWasted = group.files
-          .filter((f) => selectedDuplicateFiles[f.path])
+          .filter((f) => selectedDuplicateFiles[f.path] && !isPathProtected(f.path))
           .reduce((fSum, f) => fSum + f.size_bytes, 0);
         return sum + groupWasted;
       }, 0)
@@ -1222,7 +1343,10 @@ export const App: React.FC = () => {
       const result: SpaceSaverCompressResult = await invoke('space_saver_compress', { options });
       const freedFormatted = result.freed_bytes > 0 ? ` Freed ${formatBytes(result.freed_bytes)}.` : '';
       const msg = `${result.message}${freedFormatted}`;
-      const updated: SpaceSaverResult = await invoke('space_saver_scan', { drive: originDrive });
+      const updated: SpaceSaverResult = await invoke('space_saver_scan', {
+        drive: originDrive,
+        protectedPaths: settings.protectedPaths,
+      });
       const existingSnap = driveCacheRef.current[originKey] || createEmptyDriveSnapshot();
       const nextExpanded = omitModeEntries(existingSnap.expandedCategories, 'space_saver');
       const nextChildren = omitModeEntries(existingSnap.categoryChildren, 'space_saver');
@@ -1254,7 +1378,6 @@ export const App: React.FC = () => {
 
   // Browser Cache handlers
   const handleChangeBrowserRetentionDays = async (days: number) => {
-    setBrowserRetentionDays(days);
     setBrowserPurgeMsg(null);
     await runBrowserCacheScan(days);
   };
@@ -1483,12 +1606,13 @@ export const App: React.FC = () => {
 
                 <div className="clean-items-scroll">
                   {quickCleanResult.categories.map((cat) => {
-                    const isParentSelected = !!selectedCleanCategories[cat.id];
+                    const catProtected = isPathProtected(cat.path);
+                    const isParentSelected = !catProtected && !!selectedCleanCategories[cat.id];
                     const children = categoryChildren[cat.id] || [];
                     const hasSpecificChildren =
                       children.length > 0 &&
                       !isParentSelected &&
-                      children.some((c) => selectedChildPaths[c.path]);
+                      children.some((c) => selectedChildPaths[childSelKey('quick_clean', c.path)]);
 
                     return (
                       <FolderCard
@@ -1498,32 +1622,35 @@ export const App: React.FC = () => {
                         description={cat.description}
                         path={cat.path}
                         tooltip={cat.path || cat.description}
+                        badges={catProtected ? <span className="clean-ratio-badge">Protected</span> : undefined}
                         sizeText={formatBytes(cat.size_bytes)}
                         subText={cat.file_count > 0 ? `${cat.file_count.toLocaleString()} files` : 'Clean'}
                         isSelected={isParentSelected || hasSpecificChildren}
-                        isEmpty={cat.size_bytes === 0}
-                        canExpand={cat.size_bytes > 0 && !!cat.path}
+                        isEmpty={cat.size_bytes === 0 || catProtected}
+                        canExpand={cat.size_bytes > 0 && (!!cat.path || (cat.paths && cat.paths.length > 0))}
                         reserveChevronSpace={true}
                         isExpanded={!!expandedCategories[cat.id]}
                         isLoadingChildren={!!loadingChildren[cat.id]}
                         emptyChildrenText="Folder is clean or items locked by running processes"
-                        onSelect={() =>
+                        onSelect={() => {
+                          if (catProtected) return;
                           toggleCategoryWithChildren(
+                            'quick_clean',
                             selectedCleanCategories,
                             setSelectedCleanCategories,
                             cat.id,
                             cat.id,
                             cat.size_bytes
-                          )
-                        }
-                        onToggleExpand={() => toggleExpandCategory(cat.id, cat.path)}
+                          );
+                        }}
+                        onToggleExpand={() => toggleExpandCategory(cat.id, cat.path, undefined, cat.paths)}
                         childrenItems={children}
                         isChildSelected={(child) =>
                           isParentSelected
-                            ? !excludedChildPaths[child.path]
-                            : !!selectedChildPaths[child.path]
+                            ? !excludedChildPaths[childSelKey('quick_clean', child.path)]
+                            : !!selectedChildPaths[childSelKey('quick_clean', child.path)]
                         }
-                        onToggleChild={(child) => toggleChildSelection(isParentSelected, child)}
+                        onToggleChild={(child) => toggleChildSelection('quick_clean', isParentSelected, child)}
                       />
                     );
                   })}
@@ -1645,12 +1772,13 @@ export const App: React.FC = () => {
                     </div>
                   ) : (
                     devCleanResult.items.map((item) => {
-                      const isParentSelected = !!selectedDevItems[item.path];
+                      const itemProtected = isPathProtected(item.path);
+                      const isParentSelected = !itemProtected && !!selectedDevItems[item.path];
                       const children = categoryChildren[item.id] || [];
                       const hasSpecificChildren =
                         children.length > 0 &&
                         !isParentSelected &&
-                        children.some((c) => selectedChildPaths[c.path]);
+                        children.some((c) => selectedChildPaths[childSelKey('dev_clean', c.path)]);
 
                       return (
                         <FolderCard
@@ -1658,33 +1786,41 @@ export const App: React.FC = () => {
                           itemKey={`dev_clean_${item.id}`}
                           title={item.project_name}
                           path={item.path}
-                          badges={<span className="clean-artifact-pill">{item.artifact_type}</span>}
+                          badges={
+                            <>
+                              <span className="clean-artifact-pill">{item.artifact_type}</span>
+                              {itemProtected && <span className="clean-ratio-badge">Protected</span>}
+                            </>
+                          }
                           sizeText={formatBytes(item.size_bytes)}
                           subText={item.file_count > 0 ? `${item.file_count.toLocaleString()} files` : 'Empty'}
                           isSelected={isParentSelected || hasSpecificChildren}
+                          isEmpty={itemProtected}
                           canExpand={item.size_bytes > 0 && !!item.path}
                           reserveChevronSpace={true}
                           isExpanded={!!expandedCategories[item.id]}
                           isLoadingChildren={!!loadingChildren[item.id]}
                           loadingChildrenText="Scanning project build files..."
                           emptyChildrenText="No subfolders found"
-                          onSelect={() =>
+                          onSelect={() => {
+                            if (itemProtected) return;
                             toggleCategoryWithChildren(
+                              'dev_clean',
                               selectedDevItems,
                               setSelectedDevItems,
                               item.path,
                               item.id,
                               item.size_bytes
-                            )
-                          }
+                            );
+                          }}
                           onToggleExpand={() => toggleExpandCategory(item.id, item.path)}
                           childrenItems={children}
                           isChildSelected={(child) =>
                             isParentSelected
-                              ? !excludedChildPaths[child.path]
-                              : !!selectedChildPaths[child.path]
+                              ? !excludedChildPaths[childSelKey('dev_clean', child.path)]
+                              : !!selectedChildPaths[childSelKey('dev_clean', child.path)]
                           }
-                          onToggleChild={(child) => toggleChildSelection(isParentSelected, child)}
+                          onToggleChild={(child) => toggleChildSelection('dev_clean', isParentSelected, child)}
                         />
                       );
                     })
@@ -1826,7 +1962,8 @@ export const App: React.FC = () => {
                           {!isCollapsed && (
                             <div className="dup-group-files">
                               {group.files.map((file, idx) => {
-                                const isChecked = !!selectedDuplicateFiles[file.path];
+                                const fileProtected = isPathProtected(file.path);
+                                const isChecked = !fileProtected && !!selectedDuplicateFiles[file.path];
                                 const isOriginal = idx === 0;
                                 return (
                                   <div
@@ -1835,18 +1972,20 @@ export const App: React.FC = () => {
                                     tabIndex={0}
                                     className={`dup-file-row ${isChecked ? 'selected-row' : ''} ${isOriginal ? 'original' : ''}`}
                                     onClick={() => {
+                                      if (fileProtected) return;
                                       setSelectedDuplicateFiles((prev) => ({
                                         ...prev,
                                         [file.path]: !prev[file.path],
                                       }));
                                     }}
                                     onKeyDown={(e) =>
-                                      handleKeyboardActivate(e, () =>
+                                      handleKeyboardActivate(e, () => {
+                                        if (fileProtected) return;
                                         setSelectedDuplicateFiles((prev) => ({
                                           ...prev,
                                           [file.path]: !prev[file.path],
-                                        }))
-                                      )
+                                        }));
+                                      })
                                     }
                                   >
                                     <div className="dup-file-info">
@@ -1958,7 +2097,7 @@ export const App: React.FC = () => {
                     const hasSpecificChildren =
                       children.length > 0 &&
                       !isParentSelected &&
-                      children.some((c) => selectedChildPaths[c.path]);
+                      children.some((c) => selectedChildPaths[childSelKey('deep_clean', c.path)]);
 
                     return (
                       <FolderCard
@@ -1987,6 +2126,7 @@ export const App: React.FC = () => {
                         emptyChildrenText="Folder is clean or items locked by Windows System"
                         onSelect={() =>
                           toggleCategoryWithChildren(
+                            'deep_clean',
                             selectedDeepCleanCategories,
                             setSelectedDeepCleanCategories,
                             cat.id,
@@ -1998,10 +2138,10 @@ export const App: React.FC = () => {
                         childrenItems={children}
                         isChildSelected={(child) =>
                           isParentSelected
-                            ? !excludedChildPaths[child.path]
-                            : !!selectedChildPaths[child.path]
+                            ? !excludedChildPaths[childSelKey('deep_clean', child.path)]
+                            : !!selectedChildPaths[childSelKey('deep_clean', child.path)]
                         }
-                        onToggleChild={(child) => toggleChildSelection(isParentSelected, child)}
+                        onToggleChild={(child) => toggleChildSelection('deep_clean', isParentSelected, child)}
                       />
                     );
                   })}

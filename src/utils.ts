@@ -5,25 +5,25 @@ export function setGlobalUnitFormat(format: 'adaptive' | 'iec') {
 }
 
 export function formatBytes(bytes: number, format?: 'adaptive' | 'iec'): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-  if (bytes < 1) return '0 B';
+  if (!Number.isFinite(bytes) || bytes < 1) return '0 B';
   const unit = format || currentUnitFormat;
-  if (unit === 'iec') {
-    const k = 1024;
-    const sizes = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
-    const i = Math.floor(Math.log(bytes) / Math.log(k));
-    if (i >= sizes.length) return `${(bytes / Math.pow(k, sizes.length - 1)).toFixed(2)} ${sizes[sizes.length - 1]}`;
-    const val = bytes / Math.pow(k, i);
-    return `${val < 10 && i > 0 ? val.toFixed(2) : val.toFixed(1)} ${sizes[i]}`;
-  } else {
-    // Decimal Metric standard (1 KB = 1000 Bytes, 1 MB = 1000^2 Bytes, 1 GB = 1000^3 Bytes)
-    const k = 1000;
-    const sizes = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
-    const i = Math.floor(Math.log(bytes) / Math.log(k));
-    if (i >= sizes.length) return `${(bytes / Math.pow(k, sizes.length - 1)).toFixed(2)} ${sizes[sizes.length - 1]}`;
-    const val = bytes / Math.pow(k, i);
-    return `${val < 10 && i > 0 ? val.toFixed(2) : val.toFixed(1)} ${sizes[i]}`;
+  const k = unit === 'iec' ? 1024 : 1000;
+  const sizes =
+    unit === 'iec'
+      ? ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB']
+      : ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+  if (bytes < k) {
+    return `${Math.round(bytes)} B`;
   }
+  let i = Math.floor(Math.log(bytes) / Math.log(k));
+  if (i + 1 < sizes.length && bytes / Math.pow(k, i) >= k - 1e-9) {
+    i += 1;
+  }
+  if (i >= sizes.length) {
+    return `${(bytes / Math.pow(k, sizes.length - 1)).toFixed(2)} ${sizes[sizes.length - 1]}`;
+  }
+  const val = bytes / Math.pow(k, i);
+  return `${val < 10 ? val.toFixed(2) : val.toFixed(1)} ${sizes[i]}`;
 }
 
 export function formatDate(timestampSec: number): string {
@@ -67,19 +67,31 @@ export function isEditableEventTarget(target: EventTarget | null): boolean {
   );
 }
 
+export function normalizeProtectedPathInput(raw: string): string {
+  const cleaned = (raw || '').trim().replace(/\//g, '\\').replace(/\\+$/, '');
+  if (cleaned.length === 2 && cleaned.endsWith(':')) {
+    return `${cleaned}\\`;
+  }
+  return cleaned;
+}
+
 export function isPathProtectedByRules(
   itemPath: string,
   itemName: string | undefined,
   protectedPaths: string[] | undefined
 ): boolean {
   if (!protectedPaths || protectedPaths.length === 0) return false;
-  const norm = (itemPath || '').trim().toLowerCase().replace(/\//g, '\\').replace(/\\+$/, '');
-  const normName = (itemName || norm.substring(norm.lastIndexOf('\\') + 1)).toLowerCase().trim();
-  const segments = norm.split('\\');
+  const norm = normalizeProtectedPathInput(itemPath).toLowerCase();
+  const normNoRoot = norm.replace(/\\+$/, '');
+  const normName = (itemName || normNoRoot.substring(normNoRoot.lastIndexOf('\\') + 1)).toLowerCase().trim();
+  const segments = normNoRoot.split('\\');
 
   return protectedPaths.some((raw) => {
-    const pNorm = raw.trim().toLowerCase().replace(/\//g, '\\').replace(/\\+$/, '');
+    const pNorm = normalizeProtectedPathInput(raw).toLowerCase();
     if (!pNorm) return false;
+    if (pNorm.endsWith('\\')) {
+      return norm === pNorm || norm.startsWith(pNorm);
+    }
     // Full/relative paths with separators match exact prefix only; bare names match folder/file names
     if (pNorm.includes('\\') || pNorm.includes(':')) {
       return norm === pNorm || norm.startsWith(pNorm + '\\');

@@ -25,6 +25,7 @@ struct ChromiumBrowserDef {
     id: &'static str,
     name: &'static str,
     exe_name: &'static str,
+    exe_path_marker: &'static str,
     rel_user_data: &'static [&'static str],
 }
 
@@ -33,24 +34,28 @@ const CHROMIUM_BROWSERS: &[ChromiumBrowserDef] = &[
         id: "chrome",
         name: "Google Chrome",
         exe_name: "chrome.exe",
+        exe_path_marker: "\\google\\chrome\\application\\",
         rel_user_data: &["Google", "Chrome", "User Data"],
     },
     ChromiumBrowserDef {
         id: "edge",
         name: "Microsoft Edge",
         exe_name: "msedge.exe",
+        exe_path_marker: "\\microsoft\\edge\\application\\",
         rel_user_data: &["Microsoft", "Edge", "User Data"],
     },
     ChromiumBrowserDef {
         id: "brave",
         name: "Brave Browser",
         exe_name: "brave.exe",
+        exe_path_marker: "\\bravesoftware\\brave-browser\\application\\",
         rel_user_data: &["BraveSoftware", "Brave-Browser", "User Data"],
     },
     ChromiumBrowserDef {
         id: "chrome_beta",
         name: "Google Chrome Beta",
         exe_name: "chrome.exe",
+        exe_path_marker: "\\google\\chrome beta\\application\\",
         rel_user_data: &["Google", "Chrome Beta", "User Data"],
     },
 ];
@@ -456,7 +461,35 @@ fn parse_indexeddb_origin_name(folder_name: &str) -> String {
 }
 
 #[cfg(windows)]
-fn find_process_pids(exe_name: &str) -> Vec<u32> {
+fn query_process_image_path_lower(pid: u32) -> Option<String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut buf = vec![0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
+    unsafe { CloseHandle(handle) };
+    if ok == 0 || len == 0 {
+        return None;
+    }
+    Some(
+        OsString::from_wide(&buf[..len as usize])
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase(),
+    )
+}
+
+#[cfg(windows)]
+fn find_process_pids(exe_name: &str, exe_path_marker: Option<&str>) -> Vec<u32> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -486,7 +519,18 @@ fn find_process_pids(exe_name: &str) -> Vec<u32> {
                 .to_string_lossy()
                 .to_ascii_lowercase();
             if name == target_lower {
-                pids.push(entry.th32ProcessID);
+                let mut matched = true;
+                if let Some(marker) = exe_path_marker {
+                    if let Some(img_path) = query_process_image_path_lower(entry.th32ProcessID) {
+                        matched = img_path.contains(marker);
+                    } else if marker.contains("beta") {
+                        // Do not misattribute unreadable Chrome Stable PIDs to Chrome Beta
+                        matched = false;
+                    }
+                }
+                if matched {
+                    pids.push(entry.th32ProcessID);
+                }
             }
             if unsafe { Process32NextW(snap, &mut entry) } == 0 {
                 break;
@@ -517,14 +561,14 @@ unsafe extern "system" fn enum_windows_close_proc(
     1
 }
 
-pub fn count_running_processes(exe_name: &str) -> usize {
+pub fn count_running_processes(exe_name: &str, exe_path_marker: Option<&str>) -> usize {
     #[cfg(windows)]
     {
-        find_process_pids(exe_name).len()
+        find_process_pids(exe_name, exe_path_marker).len()
     }
     #[cfg(not(windows))]
     {
-        let _ = exe_name;
+        let _ = (exe_name, exe_path_marker);
         0
     }
 }
@@ -671,7 +715,8 @@ fn scan_browser_instance(
         return None;
     }
 
-    let running_process_count = count_running_processes(browser.exe_name);
+    let running_process_count =
+        count_running_processes(browser.exe_name, Some(browser.exe_path_marker));
     let info_cache = parse_local_state_profiles(&user_data);
     let profile_dirs = list_profile_dirs(&user_data);
 
@@ -1334,10 +1379,18 @@ pub async fn browser_cache_purge(
                 acc
             });
 
-        let running_chrome = count_running_processes("chrome.exe");
-        let running_edge = count_running_processes("msedge.exe");
-        let running_brave = count_running_processes("brave.exe");
-        let running_process_count = running_chrome + running_edge + running_brave;
+        let running_chrome =
+            count_running_processes("chrome.exe", Some("\\google\\chrome\\application\\"));
+        let running_chrome_beta =
+            count_running_processes("chrome.exe", Some("\\google\\chrome beta\\application\\"));
+        let running_edge =
+            count_running_processes("msedge.exe", Some("\\microsoft\\edge\\application\\"));
+        let running_brave = count_running_processes(
+            "brave.exe",
+            Some("\\bravesoftware\\brave-browser\\application\\"),
+        );
+        let running_process_count =
+            running_chrome + running_chrome_beta + running_edge + running_brave;
 
         let message = if total_stats.skipped_locked_files > 0 {
             format!(
@@ -1441,20 +1494,18 @@ pub async fn close_browser_gracefully(browser_id: String) -> Result<BrowserProce
         {
             use windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows;
 
-            let Some(exe_name) = CHROMIUM_BROWSERS
-                .iter()
-                .find(|b| b.id == browser_id)
-                .map(|b| b.exe_name)
-            else {
+            let Some(def) = CHROMIUM_BROWSERS.iter().find(|b| b.id == browser_id).copied() else {
                 return Err(format!("Unsupported browser identifier: {}", browser_id));
             };
+            let exe_name = def.exe_name;
+            let marker = Some(def.exe_path_marker);
 
-            let pids: HashSet<u32> = find_process_pids(exe_name).into_iter().collect();
+            let pids: HashSet<u32> = find_process_pids(exe_name, marker).into_iter().collect();
             if pids.is_empty() {
                 return Ok(BrowserProcessActionResult {
                     closed: true,
                     remaining_processes: 0,
-                    message: format!("{} is not running.", exe_name),
+                    message: format!("{} is not running.", def.name),
                 });
             }
 
@@ -1468,23 +1519,23 @@ pub async fn close_browser_gracefully(browser_id: String) -> Result<BrowserProce
 
             for _ in 0..6 {
                 std::thread::sleep(std::time::Duration::from_millis(400));
-                let remaining = count_running_processes(exe_name);
+                let remaining = count_running_processes(exe_name, marker);
                 if remaining == 0 {
                     return Ok(BrowserProcessActionResult {
                         closed: true,
                         remaining_processes: 0,
-                        message: format!("Closed {} cleanly. Locked cache handles are released.", exe_name),
+                        message: format!("Closed {} cleanly. Locked cache handles are released.", def.name),
                     });
                 }
             }
 
-            let remaining = count_running_processes(exe_name);
+            let remaining = count_running_processes(exe_name, marker);
             Ok(BrowserProcessActionResult {
                 closed: remaining == 0,
                 remaining_processes: remaining,
                 message: format!(
                     "{} still has {} background process(es) active (check open prompts or system tray).",
-                    exe_name, remaining
+                    def.name, remaining
                 ),
             })
         }
@@ -1639,7 +1690,20 @@ pub fn list_quick_clean_browser_cache_children() -> Result<Vec<CategoryChildItem
 }
 
 pub fn is_protected_browser_cache_root(path: &Path) -> bool {
-    let norm = path.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
+    let norm = path
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_string();
+    // Only match actual Chromium browser User Data folders, not arbitrary folders named "Cache"
+    let is_chromium_user_data = norm.contains("\\user data\\")
+        && (norm.contains("\\google\\chrome")
+            || norm.contains("\\microsoft\\edge")
+            || norm.contains("\\bravesoftware\\brave-browser"));
+    if !is_chromium_user_data {
+        return false;
+    }
     let cache_roots = [
         "\\cache",
         "\\media cache",

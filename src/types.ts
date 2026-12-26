@@ -98,6 +98,7 @@ export interface CleanCategoryItem {
   name: string;
   description: string;
   path: string;
+  paths?: string[];
   size_bytes: number;
   file_count: number;
   is_selected: boolean;

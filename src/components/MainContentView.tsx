@@ -242,7 +242,15 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [selectedNode, clipboardAction, selectedPath]);
+  }, [selectedNode, clipboardAction, selectedPath, settings?.protectedPaths]);
+
+  // Reset invalid Tree-only sort fields when switching into File View
+  useEffect(() => {
+    if (activeView === 'file' && (sortField === 'files' || sortField === 'folders')) {
+      setSortField('size');
+      setSortAsc(false);
+    }
+  }, [activeView, sortField]);
 
   // Clear selection whenever view/filter/search/drive changes so stale shortcuts cannot act on hidden rows
   useEffect(() => {
@@ -611,6 +619,101 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
     flattenSearchFiles = false
   ): React.ReactNode => {
     const visibleNodes = filterVisibleNodes(nodes);
+
+    if (flattenSearchFiles) {
+      const sortedMatches = sortNodes(visibleNodes);
+      return (
+        <React.Fragment key={`group_search_${depth}`}>
+          {sortedMatches.map((node) => {
+            const isSelected = selectedPathState === node.path;
+            if (!node.is_dir) {
+              return (
+                <tr
+                  key={node.id}
+                  className={`data-row file-in-stack-row ${isSelected ? 'selected-row' : ''}`}
+                  onClick={(e) => handleRowClick(node, e)}
+                  onContextMenu={(e) => handleRowContextMenu(e, node)}
+                  onDoubleClick={() => handleOpen(node.path)}
+                >
+                  <td className="col-name" style={{ paddingLeft: '8px' }}>
+                    <div className="name-cell">
+                      <span className="chevron-spacer" />
+                      <File size={15} className="file-icon" />
+                      <span className="name-text" title={node.path}>
+                        {node.name}
+                      </span>
+                    </div>
+                  </td>
+
+                  <td className="col-size">{formatBytes(node.size, settings?.scanUnitFormat)}</td>
+
+                  <td className="col-pct">
+                    <div className="pct-cell">
+                      <span className="pct-number">
+                        {node.percentage_of_parent.toFixed(1)}%
+                      </span>
+                      <div className="pct-pill-track">
+                        <div
+                          className="pct-pill-fill"
+                          style={{
+                            width: `${Math.min(node.percentage_of_parent, 100)}%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  </td>
+
+                  <td className="col-files">-</td>
+                  <td className="col-folders">-</td>
+                  <td className="col-modified">{formatDate(node.modified)}</td>
+                </tr>
+              );
+            }
+            return (
+              <tr
+                key={node.id}
+                className={`data-row dir-row ${isSelected ? 'selected-row' : ''}`}
+                onClick={(e) => handleRowClick(node, e)}
+                onContextMenu={(e) => handleRowContextMenu(e, node)}
+              >
+                <td className="col-name" style={{ paddingLeft: '8px' }}>
+                  <div className="name-cell">
+                    <span className="chevron-spacer" />
+                    <Folder size={16} className="folder-icon" />
+                    <span className="name-text font-medium" title={node.path}>
+                      {node.name}
+                    </span>
+                  </div>
+                </td>
+
+                <td className="col-size">{formatBytes(node.size, settings?.scanUnitFormat)}</td>
+
+                <td className="col-pct">
+                  <div className="pct-cell">
+                    <span className="pct-number">
+                      {node.percentage_of_parent.toFixed(1)}%
+                    </span>
+                    <div className="pct-pill-track">
+                      <div
+                        className="pct-pill-fill"
+                        style={{
+                          width: `${Math.min(node.percentage_of_parent, 100)}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                </td>
+
+                <td className="col-files">{node.file_count.toLocaleString()}</td>
+                <td className="col-folders">{node.dir_count.toLocaleString()}</td>
+                <td className="col-modified">{formatDate(node.modified)}</td>
+              </tr>
+            );
+          })}
+        </React.Fragment>
+      );
+    }
+
     const subdirs = sortNodes(visibleNodes.filter((n) => n.is_dir));
     const directFiles = sortNodes(visibleNodes.filter((n) => !n.is_dir));
 
@@ -620,7 +723,7 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
     const isStackExp = !!expandedFileStacks[parentId];
 
     return (
-      <React.Fragment key={`group_${parentId}_${depth}_${flattenSearchFiles ? 'search' : 'tree'}`}>
+      <React.Fragment key={`group_${parentId}_${depth}_tree`}>
         {/* 1. File Stack Row (normal Tree View) OR Direct Matching File Rows (Tree Search View) */}
         {directFiles.length > 0 && flattenSearchFiles && (
           <>
@@ -1174,10 +1277,7 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
           </h2>
           <p className="scanning-details">
             {progress
-              ? `${progress.files_scanned.toLocaleString()} files • ${(
-                progress.bytes_scanned /
-                (1024 ** 3)
-              ).toFixed(1)} GB scanned`
+              ? `${progress.files_scanned.toLocaleString()} files • ${formatBytes(progress.bytes_scanned, settings?.scanUnitFormat)} scanned`
               : 'Streaming Master File Table across 16 threads...'}
           </p>
           {progress?.current_path && (
@@ -1233,7 +1333,7 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
               ) : displayedFlatFiles.length > 0 ? (
                 displayedFlatFiles.map((file) => {
                   const pct =
-                    maxFilteredSize > 0
+                    file.size > 0 && maxFilteredSize > 0
                       ? Math.max(2, (file.size / maxFilteredSize) * 100)
                       : 0;
                   const folderPath =
@@ -1334,8 +1434,12 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
                 <th className="th-col th-size" onClick={() => handleSort('size')}>
                   Size
                 </th>
-                <th className="th-col th-pct" onClick={() => handleSort('percentage')}>
-                  % Parent
+                <th
+                  className="th-col th-pct"
+                  onClick={() => handleSort('percentage')}
+                  title={isTreeSearchActive ? 'Percentage of total scanned drive' : 'Percentage of parent folder'}
+                >
+                  {isTreeSearchActive ? 'Drive %' : '% Parent'}
                 </th>
                 <th className="th-col th-files" onClick={() => handleSort('files')}>
                   Files

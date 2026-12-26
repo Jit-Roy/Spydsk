@@ -12,6 +12,7 @@ import {
   ChevronDown,
 } from 'lucide-react';
 import { AppSettings } from '../types';
+import { normalizeProtectedPathInput } from '../utils';
 
 interface SettingsViewProps {
   settings: AppSettings;
@@ -46,12 +47,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const handleAddProtectedPath = (pathToAdd?: string) => {
     const raw = pathToAdd !== undefined ? pathToAdd : newPathInput;
-    const cleanPath = raw.trim();
-    if (!cleanPath) return;
+    const normalized = normalizeProtectedPathInput(raw);
+    if (!normalized) return;
 
-    const normalized = cleanPath.replace(/\\+$/, '');
     const exists = settings.protectedPaths.some(
-      (p) => p.toLowerCase().replace(/\\+$/, '') === normalized.toLowerCase()
+      (p) => normalizeProtectedPathInput(p).toLowerCase() === normalized.toLowerCase()
     );
 
     if (!exists) {

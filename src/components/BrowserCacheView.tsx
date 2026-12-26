@@ -496,7 +496,7 @@ export const BrowserCacheView: React.FC<BrowserCacheViewProps> = ({
                 <button
                   type="button"
                   className="browser-close-outline-btn"
-                  disabled={closingBrowserId === b.browser_id}
+                  disabled={closingBrowserId !== null || isScanning || isAnyScanBusy || isPurging}
                   onClick={() => onCloseBrowser(b.browser_id)}
                   title={`Close ${b.browser_name} gracefully so locked cache files can be cleaned`}
                 >

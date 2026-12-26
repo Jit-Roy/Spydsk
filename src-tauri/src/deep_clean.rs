@@ -76,13 +76,76 @@ fn remove_reparse_link(path: &Path) {
     }
 }
 
-fn empty_recycle_bin_drive(drive_letter: char) -> bool {
+#[cfg(windows)]
+pub struct ComApartmentGuard(bool);
+
+#[cfg(windows)]
+impl ComApartmentGuard {
+    pub fn init() -> Self {
+        use windows_sys::Win32::System::Com::{
+            CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
+        let hr = unsafe {
+            CoInitializeEx(
+                std::ptr::null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            )
+        };
+        // S_OK (0) or S_FALSE (1) require matching CoUninitialize; RPC_E_CHANGED_MODE (<0) does not.
+        Self(hr == 0 || hr == 1)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ComApartmentGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows_sys::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
+pub fn query_recycle_bin_drive(drive_letter: char) -> (u64, usize) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
+        let _com = ComApartmentGuard::init();
+        let root = format!("{}:\\", drive_letter);
+        let wide: Vec<u16> = std::ffi::OsStr::new(&root)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut info = SHQUERYRBINFO {
+            cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+            i64Size: 0,
+            i64NumItems: 0,
+        };
+        let hr = unsafe { SHQueryRecycleBinW(wide.as_ptr(), &mut info) };
+        if hr == 0 {
+            (
+                info.i64Size.max(0) as u64,
+                info.i64NumItems.max(0) as usize,
+            )
+        } else {
+            (0, 0)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = drive_letter;
+        (0, 0)
+    }
+}
+
+pub fn empty_recycle_bin_drive(drive_letter: char) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::UI::Shell::{
             SHEmptyRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND,
         };
+        let _com = ComApartmentGuard::init();
         let root = format!("{}:\\", drive_letter);
         let wide: Vec<u16> = std::ffi::OsStr::new(&root)
             .encode_wide()
@@ -104,8 +167,44 @@ fn empty_recycle_bin_drive(drive_letter: char) -> bool {
     }
 }
 
-fn normalize_path_lower(p: &str) -> String {
-    p.trim().replace('/', "\\").trim_end_matches('\\').to_lowercase()
+pub fn normalize_path_lower(p: &str) -> String {
+    let trimmed = p.trim().replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    if trimmed.len() == 2 && trimmed.ends_with(':') {
+        format!("{}\\", trimmed)
+    } else {
+        trimmed
+    }
+}
+
+pub fn normalize_protected_rules(rules: Option<Vec<String>>) -> Vec<String> {
+    rules
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| normalize_path_lower(&p))
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+pub fn path_matches_protected(path: &str, protected_lower: &[String]) -> bool {
+    if protected_lower.is_empty() {
+        return false;
+    }
+    let path_lower = normalize_path_lower(path);
+    if path_lower.is_empty() {
+        return false;
+    }
+    protected_lower.iter().any(|prot| {
+        if prot.is_empty() {
+            return false;
+        }
+        if prot.ends_with('\\') {
+            path_lower == *prot || path_lower.starts_with(prot.as_str())
+        } else if prot.contains('\\') || prot.contains(':') {
+            path_lower == *prot || path_lower.starts_with(&format!("{}\\", prot))
+        } else {
+            path_lower.split('\\').any(|seg| seg == prot)
+        }
+    })
 }
 
 fn is_protected_path(path_lower: &str, protected_lower: &[String]) -> bool {
@@ -127,9 +226,7 @@ fn is_protected_path(path_lower: &str, protected_lower: &[String]) -> bool {
         return true;
     }
 
-    protected_lower.iter().any(|prot| {
-        !prot.is_empty() && (path_lower == prot || path_lower.starts_with(&format!("{}\\", prot)))
-    })
+    path_matches_protected(path_lower, protected_lower)
 }
 
 fn is_dev_or_vcs_dir(name_lower: &str) -> bool {
@@ -259,20 +356,26 @@ fn collect_direct_children(
     root: &Path,
     max_sub_depth: usize,
     thumbcache_only: bool,
+    protected_lower: &[String],
 ) -> Vec<CategoryChildItem> {
     let mut out = Vec::new();
     let Ok(meta) = std::fs::symlink_metadata(root) else {
         return out;
     };
 
+    let root_str = root.to_string_lossy().to_string();
+    if path_matches_protected(&root_str, protected_lower) {
+        return out;
+    }
+
     if meta.is_file() {
         let name = root
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| root.to_string_lossy().to_string());
+            .unwrap_or_else(|| root_str.clone());
         out.push(CategoryChildItem {
             name,
-            path: root.to_string_lossy().to_string(),
+            path: root_str,
             is_dir: false,
             size_bytes: meta.len(),
             file_count: 1,
@@ -284,6 +387,10 @@ fn collect_direct_children(
         for entry in entries.flatten() {
             let entry_path = entry.path();
             if is_reparse_or_symlink(&entry_path) {
+                continue;
+            }
+            let entry_str = entry_path.to_string_lossy().to_string();
+            if path_matches_protected(&entry_str, protected_lower) {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_string();
@@ -299,7 +406,7 @@ fn collect_direct_children(
                     if sz > 0 || cnt > 0 {
                         out.push(CategoryChildItem {
                             name,
-                            path: entry_path.to_string_lossy().to_string(),
+                            path: entry_str,
                             is_dir: true,
                             size_bytes: sz,
                             file_count: cnt,
@@ -308,7 +415,7 @@ fn collect_direct_children(
                 } else if em.is_file() {
                     out.push(CategoryChildItem {
                         name,
-                        path: entry_path.to_string_lossy().to_string(),
+                        path: entry_str,
                         is_dir: false,
                         size_bytes: em.len(),
                         file_count: 1,
@@ -321,23 +428,40 @@ fn collect_direct_children(
     out
 }
 
-fn scan_fixed_category(spec: FixedCategorySpec) -> (CleanCategoryItem, CachedDeepCategory) {
+fn scan_fixed_category(
+    spec: FixedCategorySpec,
+    protected_lower: &[String],
+) -> (CleanCategoryItem, CachedDeepCategory) {
     let mut total_size = 0u64;
     let mut total_files = 0usize;
     let mut children = Vec::new();
     let mut seen_paths = HashSet::new();
+    let mut active_path_strings = Vec::new();
 
     for p in &spec.paths {
+        let p_str = p.to_string_lossy().to_string();
+        if path_matches_protected(&p_str, protected_lower) {
+            continue;
+        }
         if !p.exists() {
             continue;
         }
-        let key = normalize_path_lower(&p.to_string_lossy());
+        let key = normalize_path_lower(&p_str);
         if !seen_paths.insert(key) {
             continue;
         }
+        active_path_strings.push(p_str.clone());
 
-        if spec.thumbcache_only {
-            let direct = collect_direct_children(p, 1, true);
+        if spec.id == "recycle_bin" {
+            let dl = p_str.chars().next().unwrap_or('C').to_ascii_uppercase();
+            let (sz, cnt) = query_recycle_bin_drive(dl);
+            total_size += sz;
+            total_files += cnt;
+            if sz > 0 || cnt > 0 {
+                children.extend(collect_direct_children(p, 2, false, protected_lower));
+            }
+        } else if spec.thumbcache_only {
+            let direct = collect_direct_children(p, 1, true, protected_lower);
             for item in direct {
                 total_size += item.size_bytes;
                 total_files += item.file_count;
@@ -348,7 +472,7 @@ fn scan_fixed_category(spec: FixedCategorySpec) -> (CleanCategoryItem, CachedDee
             total_size += sz;
             total_files += cnt;
             if sz > 0 || cnt > 0 {
-                children.extend(collect_direct_children(p, 2, false));
+                children.extend(collect_direct_children(p, 2, false, protected_lower));
             }
         }
     }
@@ -361,7 +485,7 @@ fn scan_fixed_category(spec: FixedCategorySpec) -> (CleanCategoryItem, CachedDee
     let first_existing = spec
         .paths
         .iter()
-        .find(|p| p.exists())
+        .find(|p| p.exists() && !path_matches_protected(&p.to_string_lossy(), protected_lower))
         .or_else(|| spec.paths.first())
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
@@ -377,6 +501,7 @@ fn scan_fixed_category(spec: FixedCategorySpec) -> (CleanCategoryItem, CachedDee
         name: spec.name,
         description: spec.description.to_string(),
         path: display_path,
+        paths: active_path_strings,
         size_bytes: total_size,
         file_count: total_files,
         is_selected: spec.is_selected && total_size > 0,
@@ -746,6 +871,7 @@ fn build_file_bucket_category(
         name: name.to_string(),
         description: description.to_string(),
         path: root_display.to_string(),
+        paths: Vec::new(),
         size_bytes: total_size,
         file_count: total_files,
         is_selected: is_selected && total_size > 0,
@@ -795,6 +921,7 @@ fn build_dir_bucket_category(
         name: name.to_string(),
         description: description.to_string(),
         path: root_display.to_string(),
+        paths: Vec::new(),
         size_bytes: total_size,
         file_count: total_files,
         is_selected: is_selected && total_size > 0,
@@ -1008,7 +1135,7 @@ pub fn run_deep_clean_scan(
 
         let fixed_results: Vec<(CleanCategoryItem, CachedDeepCategory)> = fixed_specs
             .into_par_iter()
-            .map(scan_fixed_category)
+            .map(|spec| scan_fixed_category(spec, &protected_lower))
             .collect();
 
         for (item, cached) in fixed_results {
@@ -1070,7 +1197,7 @@ pub fn run_deep_clean_scan(
             is_safe: false,
             thumbcache_only: false,
         };
-        let (recycle_item, recycle_cache) = scan_fixed_category(recycle_spec);
+        let (recycle_item, recycle_cache) = scan_fixed_category(recycle_spec, &protected_lower);
         cache_map.insert(recycle_item.id.clone(), recycle_cache);
         categories.push(recycle_item);
 
@@ -1195,17 +1322,26 @@ pub fn get_deep_clean_children(
 pub fn purge_deep_clean_categories<F>(
     drive: &str,
     category_ids: Vec<String>,
+    excluded_paths: &[String],
+    protected_paths: &[String],
     deep_cache: &DeepCleanCache,
-    purge_dir_contents_fn: F,
+    purge_dir_contents_filtered_fn: F,
 ) -> (u64, usize, Vec<String>)
 where
-    F: Fn(&Path) -> (u64, usize),
+    F: Fn(&Path, &HashSet<String>, &[String]) -> (u64, usize),
 {
     let drive_letter = drive.chars().next().unwrap_or('C').to_ascii_uppercase();
     let drive_key = format!("{}:\\", drive_letter).to_lowercase();
     let mut total_freed = 0u64;
     let mut total_removed = 0usize;
     let mut purged_paths = Vec::new();
+
+    let protected_lower = normalize_protected_rules(Some(protected_paths.to_vec()));
+    let excluded_set: HashSet<String> = excluded_paths
+        .iter()
+        .map(|p| normalize_path_lower(p))
+        .filter(|p| !p.is_empty())
+        .collect();
 
     let cached_targets: HashMap<String, Vec<PathBuf>> = deep_cache
         .read()
@@ -1237,15 +1373,18 @@ where
     for cat_id in &category_ids {
         if cat_id == "recycle_bin" {
             let bin_path = PathBuf::from(format!("{}:\\$Recycle.Bin", drive_letter));
-            let (est_sz, est_cnt) = if bin_path.exists() {
-                fast_scan_entry(&bin_path, 5, 0)
-            } else {
-                (0, 0)
-            };
-            if est_cnt > 0 && empty_recycle_bin_drive(drive_letter) {
-                total_freed += est_sz;
-                total_removed += est_cnt;
-                purged_paths.push(bin_path.to_string_lossy().to_string());
+            let bin_str = bin_path.to_string_lossy().to_string();
+            if path_matches_protected(&bin_str, &protected_lower)
+                || excluded_set.contains(&normalize_path_lower(&bin_str))
+            {
+                continue;
+            }
+            let (before_sz, before_cnt) = query_recycle_bin_drive(drive_letter);
+            if before_cnt > 0 && empty_recycle_bin_drive(drive_letter) {
+                let (after_sz, after_cnt) = query_recycle_bin_drive(drive_letter);
+                total_freed += before_sz.saturating_sub(after_sz);
+                total_removed += before_cnt.saturating_sub(after_cnt);
+                purged_paths.push(bin_str);
             }
             continue;
         }
@@ -1257,14 +1396,25 @@ where
                         continue;
                     };
                     let t_str = target.to_string_lossy().to_string();
+                    let t_norm = normalize_path_lower(&t_str);
+                    if path_matches_protected(&t_str, &protected_lower)
+                        || excluded_set.contains(&t_norm)
+                    {
+                        continue;
+                    }
                     if is_reparse_or_symlink(target) {
                         // Never follow a junction or symlink target during purge; unlink only the link
                         remove_reparse_link(target);
                         continue;
                     }
                     if meta.is_dir() {
-                        let (f, c) = purge_dir_contents_fn(target);
-                        let _ = std::fs::remove_dir(target);
+                        let (f, c) =
+                            purge_dir_contents_filtered_fn(target, &excluded_set, &protected_lower);
+                        if excluded_set.is_empty() && protected_lower.is_empty() {
+                            let _ = std::fs::remove_dir(target);
+                        } else {
+                            let _ = std::fs::remove_dir(target); // succeeds only if empty
+                        }
                         total_freed += f;
                         total_removed += c;
                         if c > 0 || !target.exists() {
@@ -1285,18 +1435,31 @@ where
 
         if let Some(spec) = fixed_specs.iter().find(|s| s.id == cat_id.as_str()) {
             for p in &spec.paths {
+                let p_str = p.to_string_lossy().to_string();
+                let p_norm = normalize_path_lower(&p_str);
+                if path_matches_protected(&p_str, &protected_lower)
+                    || excluded_set.contains(&p_norm)
+                {
+                    continue;
+                }
                 let Ok(meta) = std::fs::symlink_metadata(p) else {
                     continue;
                 };
                 if is_reparse_or_symlink(p) {
                     continue;
                 }
-                let p_str = p.to_string_lossy().to_string();
                 if spec.thumbcache_only {
                     if let Ok(entries) = std::fs::read_dir(p) {
                         for entry in entries.flatten() {
                             let ep = entry.path();
                             if is_reparse_or_symlink(&ep) {
+                                continue;
+                            }
+                            let ep_str = ep.to_string_lossy().to_string();
+                            let ep_norm = normalize_path_lower(&ep_str);
+                            if path_matches_protected(&ep_str, &protected_lower)
+                                || excluded_set.contains(&ep_norm)
+                            {
                                 continue;
                             }
                             let lower = entry.file_name().to_string_lossy().to_lowercase();
@@ -1307,7 +1470,7 @@ where
                                         if std::fs::remove_file(&ep).is_ok() {
                                             total_freed += len;
                                             total_removed += 1;
-                                            purged_paths.push(ep.to_string_lossy().to_string());
+                                            purged_paths.push(ep_str);
                                         }
                                     }
                                 }
@@ -1322,7 +1485,8 @@ where
                         purged_paths.push(p_str);
                     }
                 } else if meta.is_dir() {
-                    let (f, c) = purge_dir_contents_fn(p);
+                    let (f, c) =
+                        purge_dir_contents_filtered_fn(p, &excluded_set, &protected_lower);
                     total_freed += f;
                     total_removed += c;
                     if c > 0 {

@@ -1,19 +1,21 @@
 use crossbeam_deque::{Injector, Steal, Stealer, Worker};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 use tauri::Emitter;
 
 #[cfg(windows)]
-use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 #[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
-    FindClose, FindFirstFileExW, FindNextFileW, FindExInfoBasic,
-    FindExSearchNameMatch, FIND_FIRST_EX_LARGE_FETCH,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, WIN32_FIND_DATAW,
+    CreateFileW, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
+    FindNextFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH,
+    OPEN_EXISTING, WIN32_FIND_DATAW,
 };
 
 use crate::models::{ExtensionStat, FileNode, ScanProgress};
@@ -142,13 +144,43 @@ fn filetime_to_unix_secs(ft_high: u32, ft_low: u32) -> u64 {
     }
 }
 
+#[cfg(windows)]
+fn dir_volume_file_id(path: &str) -> Option<(u32, u64)> {
+    let wide = to_wide_null(path);
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return None;
+    }
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    unsafe { CloseHandle(handle) };
+    if ok == 0 {
+        return None;
+    }
+    let file_id = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+    Some((info.dwVolumeSerialNumber, file_id))
+}
+
 struct WorkTask {
     dir_id: usize,
     parent_id: Option<usize>,
     dir_path: String,
     dir_name: String,
     dir_modified: u64,
+    depth: usize,
 }
+
+const MAX_SCAN_DEPTH: usize = 96;
 
 fn find_task<T>(
     local: &Worker<T>,
@@ -204,11 +236,13 @@ pub fn perform_scan<R: tauri::Runtime>(
             .map(|list| {
                 list.iter()
                     .map(|p| {
-                        p.trim()
-                            .replace('/', "\\")
-                            .to_lowercase()
-                            .trim_end_matches('\\')
-                            .to_string()
+                        let clean = p.trim().replace('/', "\\").to_lowercase();
+                        let trimmed = clean.trim_end_matches('\\').to_string();
+                        if trimmed.len() == 2 && trimmed.ends_with(':') {
+                            format!("{}\\", trimmed)
+                        } else {
+                            trimmed
+                        }
                     })
                     .filter(|p| !p.is_empty())
                     .collect()
@@ -220,6 +254,16 @@ pub fn perform_scan<R: tauri::Runtime>(
         .as_ref()
         .and_then(|o| o.skip_junctions)
         .unwrap_or(true);
+
+    let visited_dir_ids: Arc<Mutex<HashSet<(u32, u64)>>> = Arc::new(Mutex::new(HashSet::new()));
+    #[cfg(windows)]
+    if !skip_junctions {
+        if let Some(root_fid) = dir_volume_file_id(&target_path) {
+            if let Ok(mut guard) = visited_dir_ids.lock() {
+                guard.insert(root_fid);
+            }
+        }
+    }
 
     let num_threads = determine_optimal_worker_threads();
     println!(
@@ -239,6 +283,7 @@ pub fn perform_scan<R: tauri::Runtime>(
         dir_path: target_path.clone(),
         dir_name: root_name.clone(),
         dir_modified: 0,
+        depth: 0,
     });
 
     let mut workers = Vec::with_capacity(num_threads);
@@ -273,6 +318,7 @@ pub fn perform_scan<R: tauri::Runtime>(
         let app_handle_clone = app_handle.clone();
         let prot_paths = Arc::clone(&normalized_protected);
         let thread_skip_junctions = skip_junctions;
+        let visited_ids = Arc::clone(&visited_dir_ids);
 
         let my_stealers: Vec<Stealer<WorkTask>> = stealers
             .iter()
@@ -343,7 +389,9 @@ pub fn perform_scan<R: tauri::Runtime>(
                                             let lower_path = entry_full_path.to_lowercase();
                                             let entry_lower = entry_name.to_lowercase();
                                             prot_paths.iter().any(|p| {
-                                                if p.contains('\\') {
+                                                if p.ends_with('\\') {
+                                                    lower_path == *p || lower_path.starts_with(p)
+                                                } else if p.contains('\\') || p.contains(':') {
                                                     lower_path == *p || lower_path.starts_with(&format!("{}\\", p))
                                                 } else {
                                                     entry_lower == *p
@@ -361,8 +409,21 @@ pub fn perform_scan<R: tauri::Runtime>(
                                         }
 
                                         if is_dir {
-                                            if !thread_skip_junctions || !is_reparse {
-                                                pending_subdirs.push((entry_name, entry_full_path, mod_time));
+                                            let within_depth = task.depth < MAX_SCAN_DEPTH;
+                                            if within_depth && (!thread_skip_junctions || !is_reparse) {
+                                                let mut allow_dir = true;
+                                                if !thread_skip_junctions {
+                                                    if let Some(fid) = dir_volume_file_id(&entry_full_path) {
+                                                        if let Ok(mut guard) = visited_ids.lock() {
+                                                            allow_dir = guard.insert(fid);
+                                                        }
+                                                    } else if is_reparse {
+                                                        allow_dir = false;
+                                                    }
+                                                }
+                                                if allow_dir {
+                                                    pending_subdirs.push((entry_name, entry_full_path, mod_time));
+                                                }
                                             }
                                         } else {
                                             let file_size = ((find_data.nFileSizeHigh as u64) << 32)
@@ -417,6 +478,7 @@ pub fn perform_scan<R: tauri::Runtime>(
                                     dir_path: sub_path,
                                     dir_name: sub_name,
                                     dir_modified: sub_mod,
+                                    depth: task.depth + 1,
                                 });
                             }
                         }
@@ -610,9 +672,9 @@ pub fn perform_scan<R: tauri::Runtime>(
 
         if let Some(parent_id) = nodes[d].parent_id {
             if parent_id < total_dirs_count {
-                nodes[parent_id].size += d_size;
-                nodes[parent_id].file_count += d_files;
-                nodes[parent_id].dir_count += d_dirs;
+                nodes[parent_id].size = nodes[parent_id].size.saturating_add(d_size);
+                nodes[parent_id].file_count = nodes[parent_id].file_count.saturating_add(d_files);
+                nodes[parent_id].dir_count = nodes[parent_id].dir_count.saturating_add(d_dirs);
             }
         }
     }

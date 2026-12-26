@@ -75,6 +75,8 @@ pub struct CleanCategoryItem {
     pub name: String,
     pub description: String,
     pub path: String,
+    #[serde(default)]
+    pub paths: Vec<String>,
     pub size_bytes: u64,
     pub file_count: usize,
     pub is_selected: bool,

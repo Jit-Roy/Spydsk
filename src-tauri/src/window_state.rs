@@ -230,13 +230,15 @@ pub fn restore_main_window_state(app: &AppHandle) {
         let visible = valid_size
             && is_rect_visible_on_monitors(&window, saved.x, saved.y, saved.width, saved.height);
 
-        if valid_size {
-            let _ = window.set_size(Size::Physical(PhysicalSize::new(saved.width, saved.height)));
-        }
         if visible {
             let _ = window.set_position(Position::Physical(PhysicalPosition::new(saved.x, saved.y)));
         } else {
             let _ = window.center();
+        }
+        // Size after positioning so moving a hidden window to a secondary monitor with different DPI
+        // does not cause Windows WM_DPICHANGED to rescale the restored physical dimensions.
+        if valid_size {
+            let _ = window.set_size(Size::Physical(PhysicalSize::new(saved.width, saved.height)));
         }
 
         if let Ok(mut st) = manager.state.lock() {
@@ -306,7 +308,7 @@ pub fn capture_and_persist_window(window: &Window, force_save: bool) {
             st.maximized = is_maximized;
             if !is_maximized {
                 if let Ok(pos) = window.outer_position() {
-                    if pos.x > -10_000 && pos.y > -10_000 {
+                    if pos.x > -30_000 && pos.y > -30_000 {
                         st.x = pos.x;
                         st.y = pos.y;
                     }
