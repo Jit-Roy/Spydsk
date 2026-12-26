@@ -1,6 +1,7 @@
 import React from 'react';
 import { ChevronDown, ChevronRight, File, Folder, Loader2 } from 'lucide-react';
 import { CategoryChildItem } from '../types';
+import { handleKeyboardActivate } from '../utils';
 import { formatBytes } from '../utils';
 
 export interface FolderCardProps {
@@ -82,9 +83,12 @@ export const FolderCard: React.FC<FolderCardProps> = ({
   return (
     <>
       <div
+        role="button"
+        tabIndex={0}
         className={cardClasses}
         title={tooltip || path || description || title}
         onClick={onSelect}
+        onKeyDown={(e) => handleKeyboardActivate(e, onSelect)}
       >
         <div className="clean-item-left">
           {canExpand && onToggleExpand ? (
@@ -140,12 +144,15 @@ export const FolderCard: React.FC<FolderCardProps> = ({
               return (
                 <div
                   key={child.path}
+                  role="button"
+                  tabIndex={0}
                   className={`clean-child-row ${childSelected ? 'selected-row' : ''}`}
                   title={child.path}
                   onClick={(e) => {
                     e.stopPropagation();
                     onToggleChild?.(child);
                   }}
+                  onKeyDown={(e) => handleKeyboardActivate(e, () => onToggleChild?.(child))}
                   onDoubleClick={(e) => {
                     e.stopPropagation();
                     onDoubleClickChild?.(child);

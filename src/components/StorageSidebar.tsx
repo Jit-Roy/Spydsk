@@ -12,7 +12,7 @@ import {
   Globe,
 } from 'lucide-react';
 import { DriveInfo, AppMode } from '../types';
-import { formatBytes } from '../utils';
+import { formatBytes, handleKeyboardActivate } from '../utils';
 
 interface StorageSidebarProps {
   drives: DriveInfo[];
@@ -80,8 +80,11 @@ export const StorageSidebar: React.FC<StorageSidebarProps> = ({
           return (
             <div
               key={mode.key}
+              role="button"
+              tabIndex={0}
               className={`sidebar-item-row ${isActive ? 'active' : ''}`}
               onClick={() => onSelectMode(mode.key)}
+              onKeyDown={(e) => handleKeyboardActivate(e, () => onSelectMode(mode.key))}
               title={mode.label}
             >
               <span className="sidebar-item-icon">{mode.icon}</span>
@@ -112,8 +115,11 @@ export const StorageSidebar: React.FC<StorageSidebarProps> = ({
             return (
               <div
                 key={d.mount_point}
+                role="button"
+                tabIndex={0}
                 className={`sidebar-item-row ${isSelected ? 'active' : ''}`}
                 onClick={() => onSelectDrive(d.mount_point)}
+                onKeyDown={(e) => handleKeyboardActivate(e, () => onSelectDrive(d.mount_point))}
                 title={`${d.mount_point} (${formatBytes(d.free_bytes)} free of ${formatBytes(d.total_bytes)})`}
               >
                 <span className="sidebar-item-icon">
@@ -129,9 +135,12 @@ export const StorageSidebar: React.FC<StorageSidebarProps> = ({
       {/* 3. Settings at the bottom */}
       <div className="sidebar-footer">
         <div
+          role="button"
+          tabIndex={0}
           className={`sidebar-item-row ${activeMode === 'settings' ? 'active' : ''}`}
           title="Settings"
           onClick={() => onSelectMode('settings')}
+          onKeyDown={(e) => handleKeyboardActivate(e, () => onSelectMode('settings'))}
         >
           <span className="sidebar-item-icon">
             <Settings size={16} />

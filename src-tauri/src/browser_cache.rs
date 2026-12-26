@@ -1096,7 +1096,7 @@ pub async fn browser_cache_scan(retention_days: Option<u32>) -> Result<BrowserCa
     .map_err(|e| format!("Browser cache scan failed: {}", e))?
 }
 
-fn is_allowed_chromium_cleanup_path(path: &Path) -> bool {
+fn is_allowed_chromium_cleanup_path(path: &Path, for_compression: bool) -> bool {
     if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
         return false;
     }
@@ -1126,7 +1126,7 @@ fn is_allowed_chromium_cleanup_path(path: &Path) -> bool {
         return false;
     }
 
-    // Hard-block sensitive user data files & folders
+    // Hard-block sensitive user data files & folders (extensions cannot be deleted, only compressed)
     let forbidden = [
         "\\cookies",
         "\\login data",
@@ -1140,12 +1140,14 @@ fn is_allowed_chromium_cleanup_path(path: &Path) -> bool {
         "\\local storage",
         "\\local state",
         "\\service worker\\database",
-        "\\extensions",
     ];
     if forbidden
         .iter()
         .any(|f| norm.ends_with(f) || norm.contains(&(f.to_string() + "\\")))
     {
+        return false;
+    }
+    if !for_compression && (norm.ends_with("\\extensions") || norm.contains("\\extensions\\")) {
         return false;
     }
 
@@ -1178,9 +1180,10 @@ fn is_allowed_chromium_cleanup_path(path: &Path) -> bool {
         "\\file system",
     ];
 
-    allowed_markers
+    let matches_allowed = allowed_markers
         .iter()
-        .any(|m| norm.ends_with(m) || norm.contains(&(m.to_string() + "\\")))
+        .any(|m| norm.ends_with(m) || norm.contains(&(m.to_string() + "\\")));
+    matches_allowed || (for_compression && (norm.ends_with("\\extensions") || norm.contains("\\extensions\\")))
 }
 
 #[derive(Default)]
@@ -1266,7 +1269,7 @@ fn purge_single_target_path(path: &Path, cutoff_ft: Option<u64>, remove_root_dir
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return PurgeStats::default();
     };
-    if meta.file_type().is_symlink() || !is_allowed_chromium_cleanup_path(path) {
+    if meta.file_type().is_symlink() || !is_allowed_chromium_cleanup_path(path, false) {
         return PurgeStats::default();
     }
 
@@ -1361,7 +1364,7 @@ pub async fn browser_cache_purge(
     .map_err(|e| format!("Browser cache purge failed: {}", e))??;
 
     if res.removed_files > 0 {
-        crate::tree_sync::apply_tree_changes_and_emit(&app, &state, &unique_paths, &[]);
+        crate::tree_sync::sync_touched_paths_and_emit(&app, &state, &unique_paths);
     }
 
     Ok(res)
@@ -1383,7 +1386,7 @@ pub async fn browser_cache_compress(paths: Vec<String>) -> Result<(usize, u64, S
                 let Ok(meta) = std::fs::symlink_metadata(p) else {
                     continue;
                 };
-                if meta.file_type().is_symlink() || !is_allowed_chromium_cleanup_path(p) {
+                if meta.file_type().is_symlink() || !is_allowed_chromium_cleanup_path(p, true) {
                     continue;
                 }
 
@@ -1576,15 +1579,32 @@ pub fn scan_quick_clean_browser_caches() -> (u64, usize, String) {
     (totals.0, totals.1, display_path)
 }
 
-pub fn purge_quick_clean_browser_caches() -> (u64, usize) {
+pub fn purge_quick_clean_browser_caches() -> (u64, usize, Vec<String>) {
     let entries = collect_quick_clean_tier1_entries();
-    entries
+    let results: Vec<(u64, usize, Option<String>)> = entries
         .into_par_iter()
         .map(|(_, p)| {
             let s = purge_single_target_path(&p, None, false);
-            (s.freed_bytes, s.removed_files)
+            let touched = if s.removed_files > 0 {
+                Some(p.to_string_lossy().to_string())
+            } else {
+                None
+            };
+            (s.freed_bytes, s.removed_files, touched)
         })
-        .reduce(|| (0u64, 0usize), |a, b| (a.0 + b.0, a.1 + b.1))
+        .collect();
+
+    let mut total_freed = 0u64;
+    let mut total_removed = 0usize;
+    let mut touched_paths = Vec::new();
+    for (f, r, tp) in results {
+        total_freed += f;
+        total_removed += r;
+        if let Some(p) = tp {
+            touched_paths.push(p);
+        }
+    }
+    (total_freed, total_removed, touched_paths)
 }
 
 #[tauri::command]

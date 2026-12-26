@@ -49,6 +49,7 @@ import {
   handleHorizontalToolbarWheel,
   isEditableEventTarget,
   isPathProtectedByRules,
+  handleKeyboardActivate,
 } from './utils';
 import './App.css';
 
@@ -62,6 +63,8 @@ export const App: React.FC = () => {
   } | null>(null);
   const scanningScopeRef = useRef<{ mode: AppMode; driveKey: string } | null>(null);
   scanningScopeRef.current = scanningScope;
+  const isScanningRef = useRef<boolean>(false);
+  isScanningRef.current = isScanning;
   const browserScanSeqRef = useRef<number>(0);
   const [driveSyncKey, setDriveSyncKey] = useState<string>('C:\\');
   const [progress, setProgress] = useState<ScanProgress | null>(null);
@@ -242,8 +245,61 @@ export const App: React.FC = () => {
     [settings.protectedPaths]
   );
 
+  const keyBelongsToMode = (key: string, mode: AppMode): boolean => {
+    if (mode === 'deep_clean') return key.startsWith('deep_');
+    if (mode === 'space_saver') return key.startsWith('space_');
+    if (mode === 'dev_clean') return key.includes(':') || key.includes('\\');
+    if (mode === 'quick_clean') {
+      return !key.startsWith('deep_') && !key.startsWith('space_') && !key.includes(':') && !key.includes('\\');
+    }
+    return false;
+  };
+
+  const omitModeEntries = <T,>(map: { [k: string]: T }, mode: AppMode): { [k: string]: T } => {
+    const next: { [k: string]: T } = {};
+    for (const k of Object.keys(map)) {
+      if (!keyBelongsToMode(k, mode)) {
+        next[k] = map[k];
+      }
+    }
+    return next;
+  };
+
+  const clearChildStateForMode = (mode: AppMode) => {
+    if (!['quick_clean', 'deep_clean', 'dev_clean', 'space_saver'].includes(mode)) return;
+    const removedChildPaths = new Set<string>();
+    for (const k of Object.keys(categoryChildren)) {
+      if (keyBelongsToMode(k, mode)) {
+        for (const c of categoryChildren[k] || []) {
+          removedChildPaths.add(c.path);
+        }
+      }
+    }
+    setExpandedCategories((prev) => omitModeEntries(prev, mode));
+    setCategoryChildren((prev) => omitModeEntries(prev, mode));
+    setLoadingChildren((prev) => omitModeEntries(prev, mode));
+    if (removedChildPaths.size > 0) {
+      setSelectedChildPaths((prev) => {
+        const next: { [p: string]: boolean } = {};
+        for (const p of Object.keys(prev)) {
+          if (!removedChildPaths.has(p)) next[p] = prev[p];
+        }
+        return next;
+      });
+      setExcludedChildPaths((prev) => {
+        const next: { [p: string]: boolean } = {};
+        for (const p of Object.keys(prev)) {
+          if (!removedChildPaths.has(p)) next[p] = prev[p];
+        }
+        return next;
+      });
+    }
+  };
+
   const runBrowserCacheScan = useCallback(async (retentionDays: number) => {
+    if (isScanningRef.current) return;
     const seq = ++browserScanSeqRef.current;
+    isScanningRef.current = true;
     setIsScanning(true);
     setScanningScope({
       mode: 'browser_cache',
@@ -264,6 +320,7 @@ export const App: React.FC = () => {
       }
     } finally {
       if (seq === browserScanSeqRef.current) {
+        isScanningRef.current = false;
         setIsScanning(false);
         setScanningScope(null);
       }
@@ -272,19 +329,16 @@ export const App: React.FC = () => {
 
   // Mode-Aware Scanning Trigger
   const handleStartScan = useCallback(async (target?: string | React.MouseEvent) => {
-    if (isScanning) return;
+    if (isScanningRef.current) return;
 
     const scanPath = typeof target === 'string' ? target : selectedPath;
     const scanKey = normalizeDriveKey(scanPath);
 
-    // Reset granular child expansion and selections on new scan
-    setExpandedCategories({});
-    setCategoryChildren({});
-    setLoadingChildren({});
-    setSelectedChildPaths({});
-    setExcludedChildPaths({});
+    // Reset only the active mode's granular child expansion and selections
+    clearChildStateForMode(activeMode);
 
     if (activeMode === 'explorer') {
+      isScanningRef.current = true;
       setIsScanning(true);
       setScanningScope({ mode: 'explorer', driveKey: scanKey });
       setProgress(null);
@@ -307,6 +361,7 @@ export const App: React.FC = () => {
       } catch (err) {
         console.error('Scan error:', err);
       } finally {
+        isScanningRef.current = false;
         setIsScanning(false);
         setScanningScope(null);
       }
@@ -487,9 +542,6 @@ export const App: React.FC = () => {
         return;
       }
       setProgress(event.payload);
-      if (event.payload.is_complete) {
-        setIsScanning(false);
-      }
     });
 
     const unlistenDrives = listen('drives-updated', () => {
@@ -651,25 +703,23 @@ export const App: React.FC = () => {
           : `Successfully cleaned ${formatBytes(totalFreed)} across ${totalFiles.toLocaleString()} files!`;
 
       const refreshed: QuickCleanResult = await invoke('quick_clean_scan', { drive: originDrive });
+      const existingSnap = driveCacheRef.current[originKey] || createEmptyDriveSnapshot();
+      const nextExpanded = omitModeEntries(existingSnap.expandedCategories, 'quick_clean');
+      const nextChildren = omitModeEntries(existingSnap.categoryChildren, 'quick_clean');
       commitDrivePatch(
         originKey,
         {
           purgeSuccessMsg: msg,
           quickCleanResult: refreshed,
           selectedCleanCategories: {},
-          expandedCategories: {},
-          categoryChildren: {},
-          selectedChildPaths: {},
-          excludedChildPaths: {},
+          expandedCategories: nextExpanded,
+          categoryChildren: nextChildren,
         },
         () => {
           setPurgeSuccessMsg(msg);
           setQuickCleanResult(refreshed);
           setSelectedCleanCategories({});
-          setExpandedCategories({});
-          setCategoryChildren({});
-          setSelectedChildPaths({});
-          setExcludedChildPaths({});
+          clearChildStateForMode('quick_clean');
         }
       );
       await refreshDrives();
@@ -740,25 +790,23 @@ export const App: React.FC = () => {
         drive: originDrive,
         protectedPaths: settings.protectedPaths,
       });
+      const existingSnap = driveCacheRef.current[originKey] || createEmptyDriveSnapshot();
+      const nextExpanded = omitModeEntries(existingSnap.expandedCategories, 'deep_clean');
+      const nextChildren = omitModeEntries(existingSnap.categoryChildren, 'deep_clean');
       commitDrivePatch(
         originKey,
         {
           deepPurgeSuccessMsg: msg,
           deepCleanResult: refreshed,
           selectedDeepCleanCategories: {},
-          expandedCategories: {},
-          categoryChildren: {},
-          selectedChildPaths: {},
-          excludedChildPaths: {},
+          expandedCategories: nextExpanded,
+          categoryChildren: nextChildren,
         },
         () => {
           setDeepPurgeSuccessMsg(msg);
           setDeepCleanResult(refreshed);
           setSelectedDeepCleanCategories({});
-          setExpandedCategories({});
-          setCategoryChildren({});
-          setSelectedChildPaths({});
-          setExcludedChildPaths({});
+          clearChildStateForMode('deep_clean');
         }
       );
       await refreshDrives();
@@ -827,25 +875,23 @@ export const App: React.FC = () => {
           : `Successfully purged ${formatBytes(totalFreed)} across ${totalFiles.toLocaleString()} build files!`;
 
       const refreshed: DevCleanResult = await invoke('dev_clean_scan', { drive: originDrive });
+      const existingSnap = driveCacheRef.current[originKey] || createEmptyDriveSnapshot();
+      const nextExpanded = omitModeEntries(existingSnap.expandedCategories, 'dev_clean');
+      const nextChildren = omitModeEntries(existingSnap.categoryChildren, 'dev_clean');
       commitDrivePatch(
         originKey,
         {
           devPurgeSuccessMsg: msg,
           devCleanResult: refreshed,
           selectedDevItems: {},
-          expandedCategories: {},
-          categoryChildren: {},
-          selectedChildPaths: {},
-          excludedChildPaths: {},
+          expandedCategories: nextExpanded,
+          categoryChildren: nextChildren,
         },
         () => {
           setDevPurgeSuccessMsg(msg);
           setDevCleanResult(refreshed);
           setSelectedDevItems({});
-          setExpandedCategories({});
-          setCategoryChildren({});
-          setSelectedChildPaths({});
-          setExcludedChildPaths({});
+          clearChildStateForMode('dev_clean');
         }
       );
       await refreshDrives();
@@ -1177,21 +1223,23 @@ export const App: React.FC = () => {
       const freedFormatted = result.freed_bytes > 0 ? ` Freed ${formatBytes(result.freed_bytes)}.` : '';
       const msg = `${result.message}${freedFormatted}`;
       const updated: SpaceSaverResult = await invoke('space_saver_scan', { drive: originDrive });
+      const existingSnap = driveCacheRef.current[originKey] || createEmptyDriveSnapshot();
+      const nextExpanded = omitModeEntries(existingSnap.expandedCategories, 'space_saver');
+      const nextChildren = omitModeEntries(existingSnap.categoryChildren, 'space_saver');
       commitDrivePatch(
         originKey,
         {
           compressSuccessMsg: msg,
           spaceSaverResult: updated,
           selectedSpaceSaverItems: {},
-          expandedCategories: {},
-          categoryChildren: {},
+          expandedCategories: nextExpanded,
+          categoryChildren: nextChildren,
         },
         () => {
           setCompressSuccessMsg(msg);
           setSpaceSaverResult(updated);
           setSelectedSpaceSaverItems({});
-          setExpandedCategories({});
-          setCategoryChildren({});
+          clearChildStateForMode('space_saver');
         }
       );
       await refreshDrives();
@@ -1408,7 +1456,7 @@ export const App: React.FC = () => {
                     <button
                       type="button"
                       className="clean-purge-btn"
-                      disabled={isPurging || totalSelectedCleanSize === 0}
+                      disabled={isPurging || isScanning || totalSelectedCleanSize === 0}
                       onClick={handlePurgeQuickClean}
                     >
                       {isPurging ? (
@@ -1490,6 +1538,7 @@ export const App: React.FC = () => {
           <BrowserCacheView
             result={browserCacheResult}
             isScanning={isCurrentViewScanning}
+            isAnyScanBusy={isScanning}
             retentionDays={browserRetentionDays}
             onChangeRetentionDays={handleChangeBrowserRetentionDays}
             onStartScan={handleStartScan}
@@ -1563,7 +1612,7 @@ export const App: React.FC = () => {
                     <button
                       type="button"
                       className="clean-purge-btn"
-                      disabled={isDevPurging || totalSelectedDevSize === 0}
+                      disabled={isDevPurging || isScanning || totalSelectedDevSize === 0}
                       onClick={handlePurgeDevClean}
                     >
                       {isDevPurging ? (
@@ -1699,7 +1748,7 @@ export const App: React.FC = () => {
                     <button
                       type="button"
                       className="clean-purge-btn"
-                      disabled={isDupPurging || totalSelectedDuplicateSize === 0}
+                      disabled={isDupPurging || isScanning || totalSelectedDuplicateSize === 0}
                       onClick={handlePurgeDuplicates}
                     >
                       {isDupPurging ? (
@@ -1736,12 +1785,22 @@ export const App: React.FC = () => {
                       return (
                         <div key={group.id} className="dup-group-card">
                           <div
+                            role="button"
+                            tabIndex={0}
                             className="dup-group-header"
                             onClick={() =>
                               setCollapsedDupGroups((prev) => ({
                                 ...prev,
                                 [group.id]: !prev[group.id],
                               }))
+                            }
+                            onKeyDown={(e) =>
+                              handleKeyboardActivate(e, () =>
+                                setCollapsedDupGroups((prev) => ({
+                                  ...prev,
+                                  [group.id]: !prev[group.id],
+                                }))
+                              )
                             }
                           >
                             <div className="dup-group-header-left">
@@ -1772,6 +1831,8 @@ export const App: React.FC = () => {
                                 return (
                                   <div
                                     key={file.path}
+                                    role="button"
+                                    tabIndex={0}
                                     className={`dup-file-row ${isChecked ? 'selected-row' : ''} ${isOriginal ? 'original' : ''}`}
                                     onClick={() => {
                                       setSelectedDuplicateFiles((prev) => ({
@@ -1779,6 +1840,14 @@ export const App: React.FC = () => {
                                         [file.path]: !prev[file.path],
                                       }));
                                     }}
+                                    onKeyDown={(e) =>
+                                      handleKeyboardActivate(e, () =>
+                                        setSelectedDuplicateFiles((prev) => ({
+                                          ...prev,
+                                          [file.path]: !prev[file.path],
+                                        }))
+                                      )
+                                    }
                                   >
                                     <div className="dup-file-info">
                                       <File size={14} className="clean-file-icon" />
@@ -1856,7 +1925,7 @@ export const App: React.FC = () => {
                     <button
                       type="button"
                       className="clean-purge-btn"
-                      disabled={isDeepPurging || totalSelectedDeepCleanSize === 0}
+                      disabled={isDeepPurging || isScanning || totalSelectedDeepCleanSize === 0}
                       onClick={handlePurgeDeepClean}
                     >
                       {isDeepPurging ? (
@@ -2026,7 +2095,7 @@ export const App: React.FC = () => {
                       <button
                         type="button"
                         className="clean-purge-btn"
-                        disabled={isCompressing || selectedSpaceSaverCount === 0}
+                        disabled={isCompressing || isScanning || selectedSpaceSaverCount === 0}
                         onClick={handleCompressSpaceSaver}
                         title={spaceSaverMode === 'zip' ? 'Create ZIP archive for selected items' : 'Compress selected items using NTFS LZX'}
                       >

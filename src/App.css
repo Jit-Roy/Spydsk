@@ -774,19 +774,19 @@ body,
 /* Tree View Column Widths (Sum = 100%) */
 .fluent-table.tree-table .th-name,
 .fluent-table.tree-table .col-name {
-  width: 32%;
+  width: 29%;
 }
 
 .fluent-table.tree-table .th-size,
 .fluent-table.tree-table .col-size {
   width: 11%;
   text-align: right;
-  padding-right: 18px;
+  padding-right: 16px;
 }
 
 .fluent-table.tree-table .th-pct,
 .fluent-table.tree-table .col-pct {
-  width: 13%;
+  width: 17%;
 }
 
 .fluent-table.tree-table .th-files,
@@ -805,21 +805,21 @@ body,
 
 .fluent-table.tree-table .th-modified,
 .fluent-table.tree-table .col-modified {
-  width: 26%;
-  min-width: 170px;
+  width: 25%;
+  min-width: 160px;
   text-align: left;
-  padding-right: 20px;
+  padding-right: 18px;
 }
 
 /* File View / Flat Files Column Widths (Sum = 100%) */
 .fluent-table.file-table .th-name,
 .fluent-table.file-table .col-name {
-  width: 24%;
+  width: 22%;
 }
 
 .fluent-table.file-table .th-path,
 .fluent-table.file-table .col-path {
-  width: 22%;
+  width: 20%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -827,22 +827,22 @@ body,
 
 .fluent-table.file-table .th-size,
 .fluent-table.file-table .col-size {
-  width: 10%;
+  width: 12%;
   text-align: right;
-  padding-right: 16px;
+  padding-right: 14px;
 }
 
 .fluent-table.file-table .th-pct,
 .fluent-table.file-table .col-pct {
-  width: 12%;
+  width: 16%;
 }
 
 .fluent-table.file-table .th-modified,
 .fluent-table.file-table .col-modified {
-  width: 22%;
-  min-width: 170px;
+  width: 20%;
+  min-width: 155px;
   text-align: left;
-  padding-right: 18px;
+  padding-right: 16px;
 }
 
 .fluent-table.file-table .th-actions,
@@ -856,19 +856,19 @@ body,
 /* Default / Fallback Column Widths */
 .th-name,
 .col-name {
-  width: 32%;
+  width: 29%;
 }
 
 .th-size,
 .col-size {
   width: 11%;
   text-align: right;
-  padding-right: 20px;
+  padding-right: 18px;
 }
 
 .th-pct,
 .col-pct {
-  width: 13%;
+  width: 17%;
 }
 
 .th-files,
@@ -887,10 +887,10 @@ body,
 
 .th-modified,
 .col-modified {
-  width: 26%;
-  min-width: 170px;
+  width: 25%;
+  min-width: 160px;
   text-align: left;
-  padding-right: 20px;
+  padding-right: 18px;
 }
 
 /* Rows */
@@ -980,22 +980,26 @@ body,
 .pct-cell {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .pct-number {
-  min-width: 44px;
+  min-width: 40px;
   font-size: 12.5px;
   color: #ffffff;
+  flex-shrink: 0;
 }
 
 .pct-pill-track {
-  width: 46px;
+  flex: 1;
+  min-width: 24px;
+  max-width: 46px;
   height: 7px;
   background-color: #222228;
   border-radius: 999px;
   overflow: hidden;
-  flex-shrink: 0;
 }
 
 .pct-pill-fill {

@@ -251,7 +251,9 @@ pub fn perform_scan<R: tauri::Runtime>(
     }
 
     let next_dir_id = Arc::new(AtomicUsize::new(1));
-    let active_workers = Arc::new(AtomicUsize::new(num_threads));
+    // Exact count of queued or currently-executing WorkTasks (starts at 1 for root task).
+    // Only decremented *after* a worker pushes all child subdirs, eliminating early-exit races.
+    let pending_tasks = Arc::new(AtomicUsize::new(1));
     let files_counter = Arc::new(AtomicU64::new(0));
     let dirs_counter = Arc::new(AtomicU64::new(1)); // Root is 1
     let bytes_counter = Arc::new(AtomicU64::new(0));
@@ -261,7 +263,7 @@ pub fn perform_scan<R: tauri::Runtime>(
 
     for (thread_id, worker) in workers.into_iter().enumerate() {
         let injector = Arc::clone(&injector);
-        let active = Arc::clone(&active_workers);
+        let pending = Arc::clone(&pending_tasks);
         let next_id = Arc::clone(&next_dir_id);
         let cancel = Arc::clone(&cancel_flag);
         let files_cnt = Arc::clone(&files_counter);
@@ -281,18 +283,13 @@ pub fn perform_scan<R: tauri::Runtime>(
 
         thread_handles.push(thread::spawn(move || {
             let mut local_results: Vec<RawDirResult> = Vec::with_capacity(16_384);
-            let mut is_active = true;
 
             loop {
-                if cancel.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Acquire) {
                     break;
                 }
 
                 if let Some(task) = find_task(&worker, &injector, &my_stealers) {
-                    if !is_active {
-                        active.fetch_add(1, Ordering::Relaxed);
-                        is_active = true;
-                    }
 
                     #[cfg(windows)]
                     {
@@ -409,6 +406,7 @@ pub fn perform_scan<R: tauri::Runtime>(
                         if k > 0 {
                             let start_id = next_id.fetch_add(k, Ordering::Relaxed);
                             dirs_cnt.fetch_add(k as u64, Ordering::Relaxed);
+                            pending.fetch_add(k, Ordering::Release);
 
                             for (i, (sub_name, sub_path, sub_mod)) in pending_subdirs.into_iter().enumerate() {
                                 let child_id = start_id + i;
@@ -422,6 +420,8 @@ pub fn perform_scan<R: tauri::Runtime>(
                                 });
                             }
                         }
+
+                        pending.fetch_sub(1, Ordering::AcqRel);
 
                         if local_files_added > 0 {
                             files_cnt.fetch_add(local_files_added, Ordering::Relaxed);
@@ -462,18 +462,11 @@ pub fn perform_scan<R: tauri::Runtime>(
                     {
                         // Fallback implementation for non-Windows platforms
                         let _ = task;
+                        pending.fetch_sub(1, Ordering::AcqRel);
                     }
                 } else {
-                    if is_active {
-                        active.fetch_sub(1, Ordering::Relaxed);
-                        is_active = false;
-                    }
-
-                    if active.load(Ordering::Relaxed) == 0 && injector.is_empty() {
-                        let any_work = my_stealers.iter().any(|s| !s.is_empty()) || !worker.is_empty();
-                        if !any_work {
-                            break;
-                        }
+                    if pending.load(Ordering::Acquire) == 0 {
+                        break;
                     }
 
                     thread::yield_now();

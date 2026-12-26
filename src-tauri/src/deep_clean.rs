@@ -56,6 +56,26 @@ fn is_reparse_or_symlink(path: &Path) -> bool {
     false
 }
 
+fn remove_reparse_link(path: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                let _ = std::fs::remove_dir(path);
+            } else {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if std::fs::remove_file(path).is_err() {
+            let _ = std::fs::remove_dir(path);
+        }
+    }
+}
+
 fn empty_recycle_bin_drive(drive_letter: char) -> bool {
     #[cfg(windows)]
     {
@@ -976,6 +996,16 @@ pub fn run_deep_clean_scan(
 
     if drive_letter == 'C' {
         let fixed_specs = gather_c_drive_fixed_specs();
+        let mut sweep_exclusions = protected_lower.to_vec();
+        for spec in &fixed_specs {
+            for p in &spec.paths {
+                let norm = normalize_path_lower(&p.to_string_lossy());
+                if norm.starts_with("c:\\users\\") && !sweep_exclusions.contains(&norm) {
+                    sweep_exclusions.push(norm);
+                }
+            }
+        }
+
         let fixed_results: Vec<(CleanCategoryItem, CachedDeepCategory)> = fixed_specs
             .into_par_iter()
             .map(scan_fixed_category)
@@ -987,9 +1017,9 @@ pub fn run_deep_clean_scan(
         }
 
         let sweep = if let Some(state) = cached_scan_state {
-            sweep_from_cached_tree(state, true, &protected_lower)
+            sweep_from_cached_tree(state, true, &sweep_exclusions)
         } else {
-            sweep_dir_parallel(&root_path, 0, 6, true, &protected_lower)
+            sweep_dir_parallel(&root_path, 0, 6, true, &sweep_exclusions)
         };
 
         let mut temp_and_dumps = sweep.temp_partial;
@@ -1228,12 +1258,8 @@ where
                     };
                     let t_str = target.to_string_lossy().to_string();
                     if is_reparse_or_symlink(target) {
-                        // Never follow a junction or symlink target during purge
-                        if meta.is_dir() {
-                            let _ = std::fs::remove_dir(target);
-                        } else {
-                            let _ = std::fs::remove_file(target);
-                        }
+                        // Never follow a junction or symlink target during purge; unlink only the link
+                        remove_reparse_link(target);
                         continue;
                     }
                     if meta.is_dir() {

@@ -598,6 +598,26 @@ pub fn open_in_explorer(state: State<'_, AppState>, path: String) -> Result<(), 
     }
 }
 
+fn remove_reparse_link(path: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                let _ = std::fs::remove_dir(path);
+            } else {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if std::fs::remove_file(path).is_err() {
+            let _ = std::fs::remove_dir(path);
+        }
+    }
+}
+
 fn is_reparse_or_symlink(path: &std::path::Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
@@ -1112,11 +1132,7 @@ fn purge_dir_contents(path: &std::path::Path) -> (u64, usize) {
             };
             if is_reparse_or_symlink(&p) {
                 // Remove only the link/junction entry itself, never traverse its target
-                if meta.is_dir() {
-                    let _ = std::fs::remove_dir(&p);
-                } else {
-                    let _ = std::fs::remove_file(&p);
-                }
+                remove_reparse_link(&p);
                 continue;
             }
             if meta.is_file() {
@@ -1424,7 +1440,8 @@ pub async fn quick_clean_purge(
                     total_removed += c1 + c2;
                 }
                 "browser_cache" => {
-                    let (f, c) = crate::browser_cache::purge_quick_clean_browser_caches();
+                    let (f, c, touched) = crate::browser_cache::purge_quick_clean_browser_caches();
+                    purged_roots.extend(touched);
                     total_freed += f;
                     total_removed += c;
                 }
@@ -1455,7 +1472,7 @@ pub async fn quick_clean_purge(
     .map_err(|e| format!("Quick clean purge failed: {}", e))?;
 
     if !purged_roots.is_empty() {
-        crate::tree_sync::apply_prune_and_emit(&app, &state, &purged_roots);
+        crate::tree_sync::sync_touched_paths_and_emit(&app, &state, &purged_roots);
     }
 
     Ok((total_freed, total_removed))
@@ -1522,7 +1539,7 @@ pub async fn deep_clean_purge(
     .map_err(|e| format!("Deep clean purge failed: {}", e))?;
 
     if !purged_paths.is_empty() {
-        crate::tree_sync::apply_prune_and_emit(&app, &state, &purged_paths);
+        crate::tree_sync::sync_touched_paths_and_emit(&app, &state, &purged_paths);
     }
 
     Ok((freed, removed))
@@ -1740,7 +1757,7 @@ pub async fn dev_clean_purge(
     .map_err(|e| format!("Dev clean purge failed: {}", e))?;
 
     if !purged_paths.is_empty() {
-        crate::tree_sync::apply_prune_and_emit(&app, &state, &purged_paths);
+        crate::tree_sync::sync_touched_paths_and_emit(&app, &state, &purged_paths);
     }
 
     Ok((total_freed, total_removed))
@@ -2071,6 +2088,32 @@ pub async fn duplicate_purge(
     Ok((total_freed, total_removed))
 }
 
+fn get_dir_size_and_count_recursive(path: &std::path::Path) -> (u64, usize) {
+    get_dir_size_and_count_shallow(path, usize::MAX)
+}
+
+fn resolve_unique_zip_path(parent: &std::path::Path, base_name: &str) -> std::path::PathBuf {
+    let direct = parent.join(format!("{}.zip", base_name));
+    if !direct.exists() {
+        return direct;
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let ts_candidate = parent.join(format!("{}_{}.zip", base_name, ts));
+    if !ts_candidate.exists() {
+        return ts_candidate;
+    }
+    for idx in 1..10_000 {
+        let numbered = parent.join(format!("{}_{}_{}.zip", base_name, ts, idx));
+        if !numbered.exists() {
+            return numbered;
+        }
+    }
+    ts_candidate
+}
+
 fn get_dir_size_and_count_shallow(path: &std::path::Path, max_depth: usize) -> (u64, usize) {
     if !path.exists() || is_reparse_or_symlink(path) {
         return (0, 0);
@@ -2158,11 +2201,7 @@ pub async fn purge_specific_paths(
                 continue;
             };
             if is_reparse_or_symlink(&p) {
-                if meta.is_dir() {
-                    let _ = std::fs::remove_dir(&p);
-                } else {
-                    let _ = std::fs::remove_file(&p);
-                }
+                remove_reparse_link(&p);
                 continue;
             }
             if meta.is_dir() {
@@ -2190,7 +2229,7 @@ pub async fn purge_specific_paths(
     .map_err(|e| format!("Purge paths failed: {}", e))?;
 
     if !purged_paths.is_empty() {
-        crate::tree_sync::apply_prune_and_emit(&app, &state, &purged_paths);
+        crate::tree_sync::sync_touched_paths_and_emit(&app, &state, &purged_paths);
     }
 
     Ok((freed, count))
@@ -2473,7 +2512,7 @@ pub async fn space_saver_compress(
 
                 let is_dir = meta.is_dir();
                 let orig_sz = if is_dir {
-                    let (sz, _) = get_dir_size_and_count_shallow(p, 4);
+                    let (sz, _) = get_dir_size_and_count_recursive(p);
                     sz
                 } else {
                     meta.len()
@@ -2487,11 +2526,7 @@ pub async fn space_saver_compress(
                     } else {
                         p.file_stem().and_then(|s| s.to_str()).unwrap_or("archive")
                     };
-                    let mut zip_dest = parent.join(format!("{}.zip", base_name));
-                    if zip_dest.exists() {
-                        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-                        zip_dest = parent.join(format!("{}_{}.zip", base_name, ts));
-                    }
+                    let zip_dest = resolve_unique_zip_path(parent, base_name);
 
                     let zip_str = zip_dest.to_string_lossy().to_string();
                     let success = create_zip_archive(p, &zip_dest).is_ok() && zip_dest.exists();
@@ -2584,61 +2619,65 @@ pub async fn space_saver_compress(
 }
 
 #[tauri::command]
-pub fn pick_folder(window: tauri::Window) -> Result<Option<String>, String> {
+pub async fn pick_folder(window: tauri::Window) -> Result<Option<String>, String> {
     #[cfg(windows)]
     {
-        use std::ffi::OsString;
-        use std::os::windows::ffi::{OsStrExt, OsStringExt};
-        use windows_sys::Win32::UI::Shell::{
-            SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE, BIF_NONEWFOLDERBUTTON,
-            BIF_RETURNONLYFSDIRS, BROWSEINFOW,
-        };
-        #[link(name = "ole32")]
-        extern "system" {
-            fn CoTaskMemFree(pv: *const core::ffi::c_void);
-        }
+        tauri::async_runtime::spawn_blocking(move || {
+            use std::ffi::OsString;
+            use std::os::windows::ffi::{OsStrExt, OsStringExt};
+            use windows_sys::Win32::UI::Shell::{
+                SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE, BIF_NONEWFOLDERBUTTON,
+                BIF_RETURNONLYFSDIRS, BROWSEINFOW,
+            };
+            #[link(name = "ole32")]
+            extern "system" {
+                fn CoTaskMemFree(pv: *const core::ffi::c_void);
+            }
 
-        let hwnd_ptr: usize = window.hwnd().map(|h| h.0 as usize).unwrap_or(0);
-        let (tx, rx) = std::sync::mpsc::channel();
+            let hwnd_ptr: usize = window.hwnd().map(|h| h.0 as usize).unwrap_or(0);
+            let (tx, rx) = std::sync::mpsc::channel();
 
-        window
-            .run_on_main_thread(move || {
-                let title: Vec<u16> = std::ffi::OsStr::new("Select a folder to protect in Spydsk")
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
-                let mut display_buf = [0u16; 260];
+            window
+                .run_on_main_thread(move || {
+                    let title: Vec<u16> = std::ffi::OsStr::new("Select a folder to protect in Spydsk")
+                        .encode_wide()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let mut display_buf = [0u16; 260];
 
-                let mut bi: BROWSEINFOW = unsafe { std::mem::zeroed() };
-                bi.hwndOwner = hwnd_ptr as _;
-                bi.pszDisplayName = display_buf.as_mut_ptr();
-                bi.lpszTitle = title.as_ptr();
-                bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_NONEWFOLDERBUTTON;
+                    let mut bi: BROWSEINFOW = unsafe { std::mem::zeroed() };
+                    bi.hwndOwner = hwnd_ptr as _;
+                    bi.pszDisplayName = display_buf.as_mut_ptr();
+                    bi.lpszTitle = title.as_ptr();
+                    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_NONEWFOLDERBUTTON;
 
-                let pidl = unsafe { SHBrowseForFolderW(&mut bi) };
-                if pidl.is_null() {
-                    let _ = tx.send(None);
-                    return;
-                }
+                    let pidl = unsafe { SHBrowseForFolderW(&mut bi) };
+                    if pidl.is_null() {
+                        let _ = tx.send(None);
+                        return;
+                    }
 
-                let mut path_buf = [0u16; 1024];
-                let ok = unsafe { SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr()) };
-                unsafe {
-                    CoTaskMemFree(pidl as *const core::ffi::c_void);
-                }
-                if ok != 0 {
-                    let len = path_buf.iter().position(|&c| c == 0).unwrap_or(0);
-                    let selected = OsString::from_wide(&path_buf[..len])
-                        .to_string_lossy()
-                        .to_string();
-                    let _ = tx.send(if selected.is_empty() { None } else { Some(selected) });
-                } else {
-                    let _ = tx.send(None);
-                }
-            })
-            .map_err(|e| e.to_string())?;
+                    let mut path_buf = [0u16; 1024];
+                    let ok = unsafe { SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr()) };
+                    unsafe {
+                        CoTaskMemFree(pidl as *const core::ffi::c_void);
+                    }
+                    if ok != 0 {
+                        let len = path_buf.iter().position(|&c| c == 0).unwrap_or(0);
+                        let selected = OsString::from_wide(&path_buf[..len])
+                            .to_string_lossy()
+                            .to_string();
+                        let _ = tx.send(if selected.is_empty() { None } else { Some(selected) });
+                    } else {
+                        let _ = tx.send(None);
+                    }
+                })
+                .map_err(|e| e.to_string())?;
 
-        rx.recv().map_err(|e| e.to_string())
+            rx.recv().map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("Folder picker failed: {}", e))?
     }
     #[cfg(not(windows))]
     {

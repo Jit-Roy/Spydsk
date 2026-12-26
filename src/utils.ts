@@ -6,6 +6,7 @@ export function setGlobalUnitFormat(format: 'adaptive' | 'iec') {
 
 export function formatBytes(bytes: number, format?: 'adaptive' | 'iec'): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1) return '0 B';
   const unit = format || currentUnitFormat;
   if (unit === 'iec') {
     const k = 1024;
@@ -85,4 +86,16 @@ export function isPathProtectedByRules(
     }
     return normName === pNorm || segments.includes(pNorm);
   });
+}
+
+export function handleKeyboardActivate(
+  e: { key: string; preventDefault: () => void; stopPropagation: () => void },
+  action?: () => void
+) {
+  if (!action) return;
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    e.stopPropagation();
+    action();
+  }
 }

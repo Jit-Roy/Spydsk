@@ -34,6 +34,7 @@ import {
   normalizeDriveKey,
   isEditableEventTarget,
   isPathProtectedByRules,
+  handleKeyboardActivate,
 } from '../utils';
 
 interface ScanTreeUpdatedPayload {
@@ -127,6 +128,7 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
 
   // In-flight load guard + live refs for async deletion reconciliation
   const loadingNodesRef = useRef<Set<number>>(new Set());
+  const loadChildrenSeqRef = useRef<number>(0);
   const expandedRef = useRef<{ [id: number]: boolean }>({});
   expandedRef.current = expanded;
   const selectedPathRef = useRef<string>(selectedPath);
@@ -135,7 +137,7 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
   rootIdRef.current = rootId;
   const loadChildrenRef = useRef<(nodeId: number, isRoot?: boolean) => Promise<void>>(async () => {});
 
-  // Close context menu & dropdown on outside click
+  // Close context menu & dropdown on outside click or Escape
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
       if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
@@ -145,8 +147,18 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
         setContextMenu(null);
       }
     };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setDropdownOpen(false);
+        setContextMenu(null);
+      }
+    };
     document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
+    window.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      window.removeEventListener('keydown', handleEsc);
+    };
   }, []);
 
   // Debounce search query so full-drive searches remain smooth while typing
@@ -241,12 +253,13 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
   // Load root children for Tree View only after backend active_drive matches selectedPath
   useEffect(() => {
     loadingNodesRef.current.clear();
+    loadChildrenSeqRef.current += 1;
     if (rootId !== null && normalizeDriveKey(driveSyncKey) === normalizeDriveKey(selectedPath)) {
       setExpanded({});
       setExpandedFileStacks({});
       setChildrenMap({});
       loadChildren(rootId, true);
-    } else if (rootId === null) {
+    } else {
       setRootNodes([]);
       setExpanded({});
       setExpandedFileStacks({});
@@ -367,6 +380,7 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
   ]);
 
   const loadChildren = async (nodeId: number, isRoot = false) => {
+    const seqAtStart = loadChildrenSeqRef.current;
     try {
       const catParam =
         selectedCategory !== 'All' ? selectedCategory.toLowerCase() : undefined;
@@ -377,6 +391,9 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
         category: catParam,
         minSizeBytes: minSizeBytes,
       });
+      if (seqAtStart !== loadChildrenSeqRef.current) {
+        return;
+      }
       if (isRoot) {
         setRootNodes(nodes);
       } else {
@@ -669,6 +686,7 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
                 <div className="name-cell">
                   {/* Chevron Arrow Toggle */}
                   <button
+                    type="button"
                     className="chevron-btn"
                     onClick={(e) => toggleExpandFileStack(parentId, e)}
                     title={isStackExp ? 'Collapse files' : 'Expand files'}
@@ -774,6 +792,7 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
                   <div className="name-cell">
                     {/* Chevron Arrow Toggle */}
                     <button
+                      type="button"
                       className="chevron-btn"
                       onClick={(e) => void toggleExpandFolder(dir, e)}
                       title={isExp ? 'Collapse folder' : 'Expand folder'}
@@ -924,7 +943,10 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
         <div className="toolbar-left-group">
           <div className="filter-dropdown-wrapper" ref={dropdownRef}>
             <button
+              type="button"
               className="filter-dropdown-btn"
+              aria-haspopup="listbox"
+              aria-expanded={dropdownOpen}
               onClick={() => {
                 if (!dropdownOpen && dropdownRef.current) {
                   const rect = dropdownRef.current.getBoundingClientRect();
@@ -946,17 +968,27 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
             {dropdownOpen && dropdownPos && (
               <div
                 className="filter-dropdown-menu"
+                role="listbox"
                 style={{ top: `${dropdownPos.top}px`, left: `${dropdownPos.left}px` }}
               >
                 {categoryOptions.map((opt) => (
                   <div
                     key={opt.key}
+                    role="option"
+                    aria-selected={selectedCategory === opt.key}
+                    tabIndex={0}
                     className={`filter-dropdown-item ${selectedCategory === opt.key ? 'active' : ''
                       }`}
                     onClick={() => {
                       onSelectCategory(opt.key);
                       setDropdownOpen(false);
                     }}
+                    onKeyDown={(e) =>
+                      handleKeyboardActivate(e, () => {
+                        onSelectCategory(opt.key);
+                        setDropdownOpen(false);
+                      })
+                    }
                   >
                     <span className="dropdown-item-icon">{opt.icon}</span>
                     <span className="dropdown-item-text">{opt.label}</span>
@@ -1251,6 +1283,7 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
                       <td className="col-actions">
                         <div className="row-actions-group">
                           <button
+                            type="button"
                             className="row-action-btn"
                             title="Open file"
                             onClick={(e) => {
@@ -1261,6 +1294,7 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
                             <ExternalLink size={13} />
                           </button>
                           <button
+                            type="button"
                             className="row-action-btn"
                             title="Reveal in File Explorer"
                             onClick={(e) => {

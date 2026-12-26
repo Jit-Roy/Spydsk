@@ -696,6 +696,26 @@ pub fn apply_prune_and_emit(app: &AppHandle, state: &AppState, paths: &[String])
     apply_tree_changes_and_emit(app, state, paths, &[])
 }
 
+/// Partition `touched_paths` into removed (`!exists()`) and surviving (`exists()`) paths
+/// so partial purges (e.g. locked files or excluded metadata) accurately re-sync rather than
+/// deleting surviving root directories from `ScanState`.
+pub fn sync_touched_paths_and_emit(
+    app: &AppHandle,
+    state: &AppState,
+    touched_paths: &[String],
+) -> bool {
+    let mut pruned = Vec::new();
+    let mut upserted = Vec::new();
+    for p in touched_paths {
+        if is_definitely_missing_on_disk(p) {
+            pruned.push(p.clone());
+        } else {
+            upserted.push(p.clone());
+        }
+    }
+    apply_tree_changes_and_emit(app, state, &pruned, &upserted)
+}
+
 pub fn extract_drive_key(path: &str) -> String {
     let trimmed = path.trim().replace('/', "\\");
     if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
@@ -970,7 +990,7 @@ pub fn reconcile_all_scanned_drives(app: &AppHandle) -> bool {
         let mut seen_norm: HashSet<String> = HashSet::new();
         for (dk, paths) in candidates_by_drive {
             let vol = extract_drive_key(&dk);
-            if !vol.is_empty() && !active_drive_mounts.is_empty() && !Path::new(&vol).exists() {
+            if vol.is_empty() || !active_drive_mounts.contains(&vol) && !Path::new(&vol).exists() {
                 continue;
             }
             for p in paths {

@@ -25,6 +25,7 @@ import { FolderCard } from './FolderCard';
 interface BrowserCacheViewProps {
   result: BrowserCacheScanResult | null;
   isScanning: boolean;
+  isAnyScanBusy: boolean;
   retentionDays: number;
   onChangeRetentionDays: (days: number) => void;
   onStartScan: () => void;
@@ -49,6 +50,7 @@ type BrowserCacheStage = 'safe' | 'caution' | 'origins' | 'site_data' | 'profile
 export const BrowserCacheView: React.FC<BrowserCacheViewProps> = ({
   result,
   isScanning,
+  isAnyScanBusy,
   retentionDays,
   onChangeRetentionDays,
   onStartScan,
@@ -346,7 +348,7 @@ export const BrowserCacheView: React.FC<BrowserCacheViewProps> = ({
             <button
               type="button"
               className="browser-inline-lzx-btn"
-              disabled={isCompressing || isPurging || isScanning}
+              disabled={isCompressing || isPurging || isScanning || isAnyScanBusy}
               title="Compress folder in-place using Windows NTFS LZX without deleting"
               onClick={(e) => {
                 e.stopPropagation();
@@ -418,7 +420,7 @@ export const BrowserCacheView: React.FC<BrowserCacheViewProps> = ({
                   <button
                     key={opt.days}
                     type="button"
-                    disabled={isScanning || isPurging || isCompressing}
+                    disabled={isScanning || isAnyScanBusy || isPurging || isCompressing}
                     className={`saver-mode-pill ${retentionDays === opt.days ? 'active' : ''}`}
                     onClick={() => onChangeRetentionDays(opt.days)}
                   >
@@ -430,7 +432,7 @@ export const BrowserCacheView: React.FC<BrowserCacheViewProps> = ({
               <button
                 type="button"
                 className="clean-purge-btn"
-                disabled={isPurging || isScanning || activeSelectedBytes === 0}
+                disabled={isPurging || isScanning || isAnyScanBusy || isCompressing || activeSelectedBytes === 0}
                 onClick={() =>
                   isOriginsStage
                     ? onPurgeSelectedOrigins(activeSelectedPaths)
@@ -583,7 +585,7 @@ export const BrowserCacheView: React.FC<BrowserCacheViewProps> = ({
             <button
               type="button"
               className="browser-subtle-btn browser-rescan-btn"
-              disabled={isScanning || isPurging || isCompressing}
+              disabled={isScanning || isAnyScanBusy || isPurging || isCompressing}
               onClick={onStartScan}
               title="Rescan browser caches"
             >

@@ -267,12 +267,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                 aria-selected={isSelected}
                                 className={`settings-unit-option ${isSelected ? 'active' : ''}`}
                                 onClick={() => {
-                                  const val = settings.minFileSizeValue || 0;
                                   const mult =
                                     unitOpt === 'GB' ? 1024 * 1024 : unitOpt === 'MB' ? 1024 : 1;
+                                  const maxForUnit = Math.floor(1_000_000_000 / mult);
+                                  const clampedVal = Math.min(
+                                    settings.minFileSizeValue || 0,
+                                    maxForUnit
+                                  );
                                   onUpdateSettings({
                                     minFileSizeUnit: unitOpt,
-                                    minFileSizeKb: val * mult,
+                                    minFileSizeValue: clampedVal,
+                                    minFileSizeKb: clampedVal * mult,
                                   });
                                   setUnitDropdownOpen(false);
                                 }}
