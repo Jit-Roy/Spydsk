@@ -229,25 +229,38 @@ pub fn perform_scan<R: tauri::Runtime>(
         return Err(format!("Path does not exist: {}", target_path));
     }
 
-    let normalized_protected: Arc<Vec<String>> = Arc::new(
-        options
-            .as_ref()
-            .and_then(|o| o.protected_paths.as_ref())
-            .map(|list| {
-                list.iter()
-                    .map(|p| {
-                        let clean = p.trim().replace('/', "\\").to_lowercase();
-                        let trimmed = clean.trim_end_matches('\\').to_string();
-                        if trimmed.len() == 2 && trimmed.ends_with(':') {
-                            format!("{}\\", trimmed)
-                        } else {
-                            trimmed
-                        }
-                    })
-                    .filter(|p| !p.is_empty())
-                    .collect()
+    let raw_protected: Vec<String> = options
+        .as_ref()
+        .and_then(|o| o.protected_paths.as_ref())
+        .map(|list| {
+            list.iter()
+                .map(|p| crate::deep_clean::normalize_path_lower(p))
+                .filter(|p| !p.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let scoped_protected = crate::deep_clean::scope_protected_rules(&raw_protected, &target_path);
+
+    enum ProtMatcher {
+        DrivePrefix(String),
+        PathExactOrSlash(String, String),
+        BareName(String),
+    }
+
+    let normalized_protected: Arc<Vec<ProtMatcher>> = Arc::new(
+        scoped_protected
+            .into_iter()
+            .map(|p| {
+                if p.ends_with('\\') {
+                    ProtMatcher::DrivePrefix(p)
+                } else if p.contains('\\') || p.contains(':') {
+                    let slash = format!("{}\\", p);
+                    ProtMatcher::PathExactOrSlash(p, slash)
+                } else {
+                    ProtMatcher::BareName(p)
+                }
             })
-            .unwrap_or_default(),
+            .collect(),
     );
 
     let skip_junctions = options
@@ -388,14 +401,14 @@ pub fn perform_scan<R: tauri::Runtime>(
                                         let is_ignored = if !prot_paths.is_empty() {
                                             let lower_path = entry_full_path.to_lowercase();
                                             let entry_lower = entry_name.to_lowercase();
-                                            prot_paths.iter().any(|p| {
-                                                if p.ends_with('\\') {
+                                            prot_paths.iter().any(|m| match m {
+                                                ProtMatcher::DrivePrefix(p) => {
                                                     lower_path == *p || lower_path.starts_with(p)
-                                                } else if p.contains('\\') || p.contains(':') {
-                                                    lower_path == *p || lower_path.starts_with(&format!("{}\\", p))
-                                                } else {
-                                                    entry_lower == *p
                                                 }
+                                                ProtMatcher::PathExactOrSlash(exact, slash) => {
+                                                    lower_path == *exact || lower_path.starts_with(slash)
+                                                }
+                                                ProtMatcher::BareName(b) => entry_lower == *b,
                                             })
                                         } else {
                                             false

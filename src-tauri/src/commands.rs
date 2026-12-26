@@ -1851,8 +1851,10 @@ pub async fn dev_clean_scan(
 
         let mut all_items = Vec::new();
         for root in scan_roots {
+            let scoped =
+                crate::deep_clean::scope_protected_rules(&prot, &root.to_string_lossy());
             let mut root_items = Vec::new();
-            find_dev_artifacts(&root, 6, 0, &prot, &mut root_items);
+            find_dev_artifacts(&root, 6, 0, &scoped, &mut root_items);
             all_items.extend(root_items);
         }
 
@@ -2162,7 +2164,8 @@ fn duplicate_scan_blocking(
 
     let mut all_files = Vec::new();
     for root in scan_roots {
-        collect_candidate_files(&root, 5, 0, protected_lower, &mut all_files);
+        let scoped = crate::deep_clean::scope_protected_rules(protected_lower, &root.to_string_lossy());
+        collect_candidate_files(&root, 5, 0, &scoped, &mut all_files);
     }
 
     let mut size_map: std::collections::HashMap<u64, Vec<String>> = std::collections::HashMap::new();
@@ -2508,6 +2511,120 @@ pub async fn purge_specific_paths(
     Ok((freed, count))
 }
 
+#[cfg(windows)]
+fn measure_dir_for_space_saver(
+    path: &std::path::Path,
+    max_depth: usize,
+    protected_lower: &[String],
+) -> (u64, usize, bool) {
+    let dir_str = path.to_string_lossy();
+    if !protected_lower.is_empty()
+        && crate::deep_clean::path_matches_protected(&dir_str, protected_lower)
+    {
+        return (0, 0, true);
+    }
+
+    let mut search_pattern = String::with_capacity(dir_str.len() + 3);
+    search_pattern.push_str(&dir_str);
+    if !dir_str.ends_with('\\') && !dir_str.ends_with('/') {
+        search_pattern.push('\\');
+    }
+    search_pattern.push('*');
+
+    let mut wide: Vec<u16> = search_pattern.encode_utf16().collect();
+    wide.push(0);
+
+    let mut find_data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    let handle = unsafe {
+        FindFirstFileExW(
+            wide.as_ptr(),
+            FindExInfoBasic,
+            &mut find_data as *mut _ as *mut _,
+            FindExSearchNameMatch,
+            std::ptr::null(),
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return (0, 0, false);
+    }
+
+    let mut total_size = 0u64;
+    let mut total_count = 0usize;
+    let mut has_protected = false;
+    let mut subdirs: Vec<std::path::PathBuf> = Vec::new();
+
+    loop {
+        let name_len = find_data
+            .cFileName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(find_data.cFileName.len());
+        let is_dot = name_len == 1 && find_data.cFileName[0] == b'.' as u16;
+        let is_dotdot = name_len == 2
+            && find_data.cFileName[0] == b'.' as u16
+            && find_data.cFileName[1] == b'.' as u16;
+
+        if !is_dot && !is_dotdot && name_len > 0 {
+            let attrs = find_data.dwFileAttributes;
+            let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+
+            if !is_reparse {
+                if !protected_lower.is_empty() {
+                    if let Ok(name) = String::from_utf16(&find_data.cFileName[..name_len]) {
+                        let ep = path.join(name);
+                        if crate::deep_clean::path_matches_protected(
+                            &ep.to_string_lossy(),
+                            protected_lower,
+                        ) {
+                            has_protected = true;
+                        } else if is_dir {
+                            if max_depth > 0 {
+                                subdirs.push(ep);
+                            }
+                        } else {
+                            total_size += ((find_data.nFileSizeHigh as u64) << 32)
+                                | (find_data.nFileSizeLow as u64);
+                            total_count += 1;
+                        }
+                    }
+                } else if is_dir {
+                    if max_depth > 0 {
+                        if let Ok(name) = String::from_utf16(&find_data.cFileName[..name_len]) {
+                            subdirs.push(path.join(name));
+                        }
+                    }
+                } else {
+                    total_size += ((find_data.nFileSizeHigh as u64) << 32)
+                        | (find_data.nFileSizeLow as u64);
+                    total_count += 1;
+                }
+            }
+        }
+
+        if unsafe { FindNextFileW(handle, &mut find_data) } == 0 {
+            break;
+        }
+    }
+
+    unsafe {
+        FindClose(handle);
+    }
+
+    for sub in subdirs {
+        let (s, c, child_prot) = measure_dir_for_space_saver(&sub, max_depth - 1, protected_lower);
+        total_size += s;
+        total_count += c;
+        if child_prot {
+            has_protected = true;
+        }
+    }
+
+    (total_size, total_count, has_protected)
+}
+
+#[cfg(not(windows))]
 fn measure_dir_for_space_saver(
     path: &std::path::Path,
     max_depth: usize,
@@ -2516,7 +2633,9 @@ fn measure_dir_for_space_saver(
     if !path.exists() || is_reparse_or_symlink(path) {
         return (0, 0, false);
     }
-    if crate::deep_clean::path_matches_protected(&path.to_string_lossy(), protected_lower) {
+    if !protected_lower.is_empty()
+        && crate::deep_clean::path_matches_protected(&path.to_string_lossy(), protected_lower)
+    {
         return (0, 0, true);
     }
     let mut total_size = 0u64;
@@ -2528,7 +2647,9 @@ fn measure_dir_for_space_saver(
             if is_reparse_or_symlink(&ep) {
                 continue;
             }
-            if crate::deep_clean::path_matches_protected(&ep.to_string_lossy(), protected_lower) {
+            if !protected_lower.is_empty()
+                && crate::deep_clean::path_matches_protected(&ep.to_string_lossy(), protected_lower)
+            {
                 has_protected = true;
                 continue;
             }
@@ -2582,6 +2703,7 @@ fn dir_contains_protected(
 
 fn find_space_saver_candidates(
     root: &std::path::Path,
+    min_folder_depth: usize,
     max_depth: usize,
     current_depth: usize,
     protected_lower: &[String],
@@ -2590,7 +2712,9 @@ fn find_space_saver_candidates(
     if current_depth > max_depth {
         return;
     }
-    if crate::deep_clean::path_matches_protected(&root.to_string_lossy(), protected_lower) {
+    if !protected_lower.is_empty()
+        && crate::deep_clean::path_matches_protected(&root.to_string_lossy(), protected_lower)
+    {
         return;
     }
 
@@ -2599,14 +2723,22 @@ fn find_space_saver_candidates(
         Err(_) => return,
     };
 
+    let mut subdirs_to_scan: Vec<(std::path::PathBuf, String, String)> = Vec::new();
+
     for entry in entries.flatten() {
         let path = entry.path();
-        if is_reparse_or_symlink(&path) {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
             continue;
         }
-        let path_str = path.to_string_lossy().to_string();
-        if crate::deep_clean::path_matches_protected(&path_str, protected_lower) {
-            continue;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                continue;
+            }
         }
         let name = entry.file_name().to_string_lossy().to_string();
         let name_lower = name.to_lowercase();
@@ -2625,40 +2757,15 @@ fn find_space_saver_candidates(
             continue;
         }
 
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
+        let path_str = path.to_string_lossy().to_string();
+        if !protected_lower.is_empty()
+            && crate::deep_clean::path_matches_protected(&path_str, protected_lower)
+        {
+            continue;
+        }
 
         if meta.is_dir() {
-            if current_depth <= 3 {
-                let (dir_size, dir_files, has_protected) =
-                    measure_dir_for_space_saver(&path, 32, protected_lower);
-                if dir_size >= 40 * 1024 * 1024 && dir_files > 3 && !has_protected {
-                    let ratio_pct = 50u32;
-                    let savings = (dir_size * ratio_pct as u64) / 100;
-                    results.push(crate::models::SpaceSaverItem {
-                        id: format!("dir_{}", path_str),
-                        name: name.clone(),
-                        path: path_str,
-                        is_dir: true,
-                        original_size_bytes: dir_size,
-                        estimated_compressed_bytes: dir_size - savings,
-                        estimated_savings_bytes: savings,
-                        compression_ratio_pct: ratio_pct,
-                        category: "Bulky Folder".to_string(),
-                        file_count: dir_files,
-                        is_selected: true,
-                    });
-                    continue;
-                }
-                // Skip descending into small folders that cannot possibly contain >=15 MB files
-                if dir_size < 15 * 1024 * 1024 {
-                    continue;
-                }
-            }
-
-            find_space_saver_candidates(&path, max_depth, current_depth + 1, protected_lower, results);
+            subdirs_to_scan.push((path, path_str, name));
         } else {
             let file_size = meta.len();
             if file_size >= 15 * 1024 * 1024 {
@@ -2692,9 +2799,9 @@ fn find_space_saver_candidates(
                 if is_candidate {
                     let savings = (file_size * ratio_pct as u64) / 100;
                     results.push(crate::models::SpaceSaverItem {
-                        id: format!("file_{}", path.to_string_lossy()),
-                        name: name.clone(),
-                        path: path.to_string_lossy().to_string(),
+                        id: format!("file_{}", path_str),
+                        name,
+                        path: path_str,
                         is_dir: false,
                         original_size_bytes: file_size,
                         estimated_compressed_bytes: file_size - savings,
@@ -2706,6 +2813,56 @@ fn find_space_saver_candidates(
                     });
                 }
             }
+        }
+    }
+
+    let evaluate_dir = |(path, path_str, name): (std::path::PathBuf, String, String)| -> Vec<crate::models::SpaceSaverItem> {
+        let mut local = Vec::new();
+        if current_depth >= min_folder_depth && current_depth <= 3 {
+            let (dir_size, dir_files, has_protected) =
+                measure_dir_for_space_saver(&path, 8, protected_lower);
+            if dir_size >= 40 * 1024 * 1024 && dir_files > 3 && !has_protected {
+                let ratio_pct = 50u32;
+                let savings = (dir_size * ratio_pct as u64) / 100;
+                local.push(crate::models::SpaceSaverItem {
+                    id: format!("dir_{}", path_str),
+                    name,
+                    path: path_str,
+                    is_dir: true,
+                    original_size_bytes: dir_size,
+                    estimated_compressed_bytes: dir_size - savings,
+                    estimated_savings_bytes: savings,
+                    compression_ratio_pct: ratio_pct,
+                    category: "Bulky Folder".to_string(),
+                    file_count: dir_files,
+                    is_selected: true,
+                });
+                return local;
+            }
+            if dir_size < 15 * 1024 * 1024 {
+                return local;
+            }
+        }
+        find_space_saver_candidates(
+            &path,
+            min_folder_depth,
+            max_depth,
+            current_depth + 1,
+            protected_lower,
+            &mut local,
+        );
+        local
+    };
+
+    if current_depth <= 1 && subdirs_to_scan.len() > 1 {
+        let par_items: Vec<crate::models::SpaceSaverItem> = subdirs_to_scan
+            .into_par_iter()
+            .flat_map(evaluate_dir)
+            .collect();
+        results.extend(par_items);
+    } else {
+        for sub in subdirs_to_scan {
+            results.extend(evaluate_dir(sub));
         }
     }
 }
@@ -2720,30 +2877,33 @@ pub async fn space_saver_scan(
         let start_time = std::time::Instant::now();
         let drive_letter = drive.chars().next().unwrap_or('C').to_ascii_uppercase();
 
-        let mut scan_roots = Vec::new();
+        let mut scan_roots: Vec<(std::path::PathBuf, usize, usize)> = Vec::new();
         if drive_letter == 'C' {
             let user_profile = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users\\Default".to_string());
             let up = std::path::PathBuf::from(&user_profile);
             for candidate in ["Downloads", "Documents", "Desktop", "Saved Games", "Videos", "Projects", "Personal Projects", "source", "dev"] {
                 let p = up.join(candidate);
                 if p.exists() {
-                    scan_roots.push((p, 4));
+                    scan_roots.push((p, 0, 4));
                 }
             }
             let crash_dumps = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| "C:\\Users\\Default\\AppData\\Local".to_string())).join("CrashDumps");
             if crash_dumps.exists() {
-                scan_roots.push((crash_dumps, 2));
+                scan_roots.push((crash_dumps, 0, 2));
             }
         } else {
-            scan_roots.push((std::path::PathBuf::from(format!("{}:\\", drive_letter)), 3));
+            scan_roots.push((std::path::PathBuf::from(format!("{}:\\", drive_letter)), 1, 3));
         }
 
-        let mut all_items = Vec::new();
-        for (root, depth) in scan_roots {
-            let mut root_items = Vec::new();
-            find_space_saver_candidates(&root, depth, 0, &prot, &mut root_items);
-            all_items.extend(root_items);
-        }
+        let mut all_items: Vec<crate::models::SpaceSaverItem> = scan_roots
+            .into_par_iter()
+            .flat_map(|(root, min_fd, max_d)| {
+                let scoped = crate::deep_clean::scope_protected_rules(&prot, &root.to_string_lossy());
+                let mut root_items = Vec::new();
+                find_space_saver_candidates(&root, min_fd, max_d, 0, &scoped, &mut root_items);
+                root_items
+            })
+            .collect();
 
         all_items.sort_by_key(|a| std::cmp::Reverse(a.estimated_savings_bytes));
         if all_items.len() > 100 {

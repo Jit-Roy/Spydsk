@@ -174,16 +174,22 @@ fn scan_dir_with_retention_filtered(
             let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 
             if let Ok(name) = String::from_utf16(&find_data.cFileName[..name_len]) {
-                let entry_path = dir.join(&name);
-                if crate::deep_clean::path_matches_protected(
-                    &entry_path.to_string_lossy(),
-                    protected_lower,
-                ) {
-                    if unsafe { FindNextFileW(handle, &mut find_data) } == 0 {
-                        break;
+                let entry_path = if protected_lower.is_empty() {
+                    if is_dir {
+                        dir.join(&name)
+                    } else {
+                        PathBuf::new()
                     }
-                    continue;
-                }
+                } else {
+                    let ep = dir.join(&name);
+                    if crate::deep_clean::path_matches_protected(&ep.to_string_lossy(), protected_lower) {
+                        if unsafe { FindNextFileW(handle, &mut find_data) } == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    ep
+                };
                 if is_dir {
                     if !is_reparse {
                         subdirs.push(entry_path);
@@ -800,9 +806,12 @@ fn scan_browser_instance(
     if !user_data.exists() || !user_data.is_dir() {
         return None;
     }
-    if crate::deep_clean::path_matches_protected(&user_data.to_string_lossy(), protected_lower) {
+    let scoped_prot =
+        crate::deep_clean::scope_protected_rules(protected_lower, &user_data.to_string_lossy());
+    if crate::deep_clean::path_matches_protected(&user_data.to_string_lossy(), &scoped_prot) {
         return None;
     }
+    let protected_lower = &scoped_prot;
 
     let running_process_count =
         count_running_processes(browser.exe_name, Some(browser.exe_path_marker));
@@ -1833,10 +1842,12 @@ pub fn scan_quick_clean_browser_caches(protected_lower: &[String]) -> (u64, usiz
     let totals: (u64, usize) = entries
         .par_iter()
         .map(|(_, p)| {
+            let scoped =
+                crate::deep_clean::scope_protected_rules(protected_lower, &p.to_string_lossy());
             let m = if p.is_dir() {
-                scan_dir_with_retention_filtered(p, None, false, protected_lower)
+                scan_dir_with_retention_filtered(p, None, false, &scoped)
             } else {
-                scan_file_with_retention(p, None, protected_lower)
+                scan_file_with_retention(p, None, &scoped)
             };
             (m.total_bytes, m.total_files)
         })
@@ -1902,10 +1913,12 @@ pub fn list_quick_clean_browser_cache_children(
     let mut items: Vec<CategoryChildItem> = entries
         .into_par_iter()
         .filter_map(|(name, p)| {
+            let scoped =
+                crate::deep_clean::scope_protected_rules(&prot_lower, &p.to_string_lossy());
             let m = if p.is_dir() {
-                scan_dir_with_retention_filtered(&p, None, false, &prot_lower)
+                scan_dir_with_retention_filtered(&p, None, false, &scoped)
             } else {
-                scan_file_with_retention(&p, None, &prot_lower)
+                scan_file_with_retention(&p, None, &scoped)
             };
             if m.total_bytes == 0 {
                 return None;

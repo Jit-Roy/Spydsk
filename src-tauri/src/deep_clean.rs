@@ -185,6 +185,39 @@ pub fn normalize_protected_rules(rules: Option<Vec<String>>) -> Vec<String> {
         .collect()
 }
 
+pub fn scope_protected_rules(rules: &[String], root_path: &str) -> Vec<String> {
+    if rules.is_empty() {
+        return Vec::new();
+    }
+    let root_norm = normalize_path_lower(root_path);
+    if root_norm.is_empty() {
+        return rules.to_vec();
+    }
+    let root_slash = if root_norm.ends_with('\\') {
+        root_norm.clone()
+    } else {
+        format!("{}\\", root_norm)
+    };
+    rules
+        .iter()
+        .filter(|pr| {
+            if !pr.contains('\\') && !pr.contains(':') {
+                // Bare name rule can match under any root
+                return true;
+            }
+            if pr.ends_with('\\') {
+                // Drive root rule overlaps if root is inside this drive or rule equals root
+                return root_norm == **pr || root_norm.starts_with(pr.as_str());
+            }
+            // Path rule overlaps if it starts under root OR covers root itself
+            pr.starts_with(&root_slash)
+                || root_norm == **pr
+                || root_norm.starts_with(&format!("{}\\", pr))
+        })
+        .cloned()
+        .collect()
+}
+
 pub fn path_matches_protected(path: &str, protected_lower: &[String]) -> bool {
     if protected_lower.is_empty() {
         return false;
@@ -193,6 +226,7 @@ pub fn path_matches_protected(path: &str, protected_lower: &[String]) -> bool {
     if path_lower.is_empty() {
         return false;
     }
+    let p_bytes = path_lower.as_bytes();
     protected_lower.iter().any(|prot| {
         if prot.is_empty() {
             return false;
@@ -200,7 +234,8 @@ pub fn path_matches_protected(path: &str, protected_lower: &[String]) -> bool {
         if prot.ends_with('\\') {
             path_lower == *prot || path_lower.starts_with(prot.as_str())
         } else if prot.contains('\\') || prot.contains(':') {
-            path_lower == *prot || path_lower.starts_with(&format!("{}\\", prot))
+            path_lower.starts_with(prot.as_str())
+                && (p_bytes.len() == prot.len() || p_bytes.get(prot.len()) == Some(&b'\\'))
         } else {
             path_lower.split('\\').any(|seg| seg == prot)
         }
@@ -262,8 +297,11 @@ pub fn recycle_bin_exclusion_active(
     {
         return true;
     }
-    // Also detect bare-name protected_paths rules (or deeper paths) inside $Recycle.Bin
-    bin_path.exists() && has_matching_descendant(bin_path, 8, excluded_set, protected_lower)
+    // Only walk $Recycle.Bin on disk if a bare-name protected rule exists (path rules for other folders cannot match inside $Recycle.Bin)
+    let has_bare_rule = protected_lower
+        .iter()
+        .any(|pr| !pr.contains('\\') && !pr.contains(':'));
+    has_bare_rule && bin_path.exists() && has_matching_descendant(bin_path, 8, excluded_set, protected_lower)
 }
 
 fn collect_protected_recycle_pair_ids(
