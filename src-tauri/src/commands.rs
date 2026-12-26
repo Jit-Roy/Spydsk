@@ -598,12 +598,7 @@ pub fn open_in_explorer(state: State<'_, AppState>, path: String) -> Result<(), 
     }
 }
 
-#[tauri::command]
-pub fn delete_to_trash(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    path: String,
-) -> Result<(), String> {
+fn move_path_to_trash(path: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -612,7 +607,7 @@ pub fn delete_to_trash(
             SHFILEOPSTRUCTW,
         };
 
-        let mut wide_path: Vec<u16> = std::ffi::OsStr::new(&path).encode_wide().collect();
+        let mut wide_path: Vec<u16> = std::ffi::OsStr::new(path).encode_wide().collect();
         // SHFileOperation requires double null termination
         wide_path.push(0);
         wide_path.push(0);
@@ -630,7 +625,6 @@ pub fn delete_to_trash(
 
         let result = unsafe { SHFileOperationW(&mut file_op) };
         if result == 0 {
-            crate::tree_sync::apply_prune_and_emit(&app, &state, &[path]);
             Ok(())
         } else {
             Err(format!("Failed to recycle file: error code {}", result))
@@ -638,10 +632,19 @@ pub fn delete_to_trash(
     }
     #[cfg(not(windows))]
     {
-        std::fs::remove_file(&path).map_err(|e| e.to_string())?;
-        crate::tree_sync::apply_prune_and_emit(&app, &state, &[path]);
-        Ok(())
+        std::fs::remove_file(path).map_err(|e| e.to_string())
     }
+}
+
+#[tauri::command]
+pub fn delete_to_trash(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<(), String> {
+    move_path_to_trash(&path)?;
+    crate::tree_sync::apply_prune_and_emit(&app, &state, &[path]);
+    Ok(())
 }
 
 #[tauri::command]
@@ -1938,6 +1941,8 @@ pub async fn space_saver_scan(drive: String) -> Result<crate::models::SpaceSaver
 
 #[tauri::command]
 pub async fn space_saver_compress(
+    app: AppHandle,
+    state: State<'_, AppState>,
     options: crate::models::SpaceSaverCompressOptions,
 ) -> Result<crate::models::SpaceSaverCompressResult, String> {
     #[cfg(windows)]
@@ -1948,6 +1953,7 @@ pub async fn space_saver_compress(
     let mut original_bytes = 0u64;
     let mut final_bytes = 0u64;
     let mut freed_bytes = 0u64;
+    let mut recycled_paths: Vec<String> = Vec::new();
 
     for path_str in &options.paths {
         let p = std::path::Path::new(path_str);
@@ -2013,7 +2019,9 @@ pub async fn space_saver_compress(
                 processed_count += 1;
 
                 if options.remove_original {
-                    let _ = delete_to_trash(path_str.clone());
+                    if move_path_to_trash(path_str).is_ok() {
+                        recycled_paths.push(path_str.clone());
+                    }
                     freed_bytes += orig_sz.saturating_sub(zip_len);
                 }
             }
@@ -2042,6 +2050,10 @@ pub async fn space_saver_compress(
                 }
             }
         }
+    }
+
+    if !recycled_paths.is_empty() {
+        crate::tree_sync::apply_prune_and_emit(&app, &state, &recycled_paths);
     }
 
     let mode_label = if options.mode == "zip" { "ZIP Archive" } else { "NTFS LZX Compression" };
