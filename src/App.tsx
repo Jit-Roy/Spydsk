@@ -69,6 +69,7 @@ export const App: React.FC = () => {
   const [driveSyncKey, setDriveSyncKey] = useState<string>('C:\\');
   const [progress, setProgress] = useState<ScanProgress | null>(null);
   const [summary, setSummary] = useState<ScanSummary | null>(null);
+  const [explorerErrorMsg, setExplorerErrorMsg] = useState<string | null>(null);
   const [selectedCategory, setSelectedCategory] = useState<CategoryFilterType>('All');
   const [activeMode, setActiveMode] = useState<AppMode>('explorer');
   const [activeView, setActiveView] = useState<'tree' | 'file'>('tree');
@@ -126,6 +127,7 @@ export const App: React.FC = () => {
   // Per-drive cached scan/cleaner UI snapshots so switching drives preserves previous data
   interface DriveUiSnapshot {
     summary: ScanSummary | null;
+    explorerErrorMsg: string | null;
     selectedCategory: CategoryFilterType;
     quickCleanResult: QuickCleanResult | null;
     selectedCleanCategories: { [id: string]: boolean };
@@ -162,6 +164,7 @@ export const App: React.FC = () => {
 
   const createEmptyDriveSnapshot = (): DriveUiSnapshot => ({
     summary: null,
+    explorerErrorMsg: null,
     selectedCategory: 'All',
     quickCleanResult: null,
     selectedCleanCategories: {},
@@ -349,6 +352,7 @@ export const App: React.FC = () => {
     if (activeMode === 'explorer') {
       setProgress(null);
       setSummary(null);
+      setExplorerErrorMsg(null);
       setSelectedCategory('All');
 
       try {
@@ -360,12 +364,18 @@ export const App: React.FC = () => {
             protected_paths: settings.protectedPaths,
           },
         });
-        commitDrivePatch(scanKey, { summary: result, selectedCategory: 'All' }, () => {
+        commitDrivePatch(scanKey, { summary: result, explorerErrorMsg: null, selectedCategory: 'All' }, () => {
           setSummary(result);
+          setExplorerErrorMsg(null);
           setSelectedCategory('All');
         });
       } catch (err) {
         console.error('Scan error:', err);
+        const errMsg = `Scan failed: ${String(err)}`;
+        commitDrivePatch(scanKey, { summary: null, explorerErrorMsg: errMsg }, () => {
+          setSummary(null);
+          setExplorerErrorMsg(errMsg);
+        });
       } finally {
         isScanningRef.current = false;
         setIsScanning(false);
@@ -551,6 +561,7 @@ export const App: React.FC = () => {
       committedDriveKeyRef.current = driveKey;
       if (cached) {
         setSummary(cached.summary ?? backendSummary);
+        setExplorerErrorMsg(cached.explorerErrorMsg ?? null);
         setSelectedCategory(cached.selectedCategory);
         setQuickCleanResult(cached.quickCleanResult);
         setSelectedCleanCategories(cached.selectedCleanCategories);
@@ -574,6 +585,7 @@ export const App: React.FC = () => {
         setExcludedChildPaths(cached.excludedChildPaths);
       } else {
         setSummary(backendSummary);
+        setExplorerErrorMsg(null);
         setSelectedCategory('All');
         setQuickCleanResult(null);
         setSelectedCleanCategories({});
@@ -718,7 +730,9 @@ export const App: React.FC = () => {
               categoryId: deepCategoryId,
             })
           : key === 'browser_cache'
-            ? await invoke('list_quick_clean_browser_cache_children')
+            ? await invoke('list_quick_clean_browser_cache_children', {
+                protectedPaths: settings.protectedPaths,
+              })
             : await invoke('list_category_children', {
                 path,
                 paths: paths && paths.length > 0 ? paths : undefined,
@@ -1183,6 +1197,7 @@ export const App: React.FC = () => {
     if (committedKey) {
       driveCacheRef.current[committedKey] = {
         summary,
+        explorerErrorMsg,
         selectedCategory,
         quickCleanResult,
         selectedCleanCategories,
@@ -1338,6 +1353,7 @@ export const App: React.FC = () => {
         paths: pathsToCompress,
         mode: spaceSaverMode,
         remove_original: spaceSaverMode === 'zip' && spaceSaverRemoveOriginal,
+        protected_paths: settings.protectedPaths,
       };
 
       const result: SpaceSaverCompressResult = await invoke('space_saver_compress', { options });
@@ -1552,9 +1568,16 @@ export const App: React.FC = () => {
                     Safely purge temporary files, Windows update downloads, crash reports,
                     and browser web caches with zero impact to your system.
                   </p>
+                  {purgeSuccessMsg && (
+                    <div className="clean-success-banner" style={{ marginBottom: 14, borderColor: '#ef4444', color: '#fca5a5' }}>
+                      <AlertTriangle size={15} />
+                      <span>{purgeSuccessMsg}</span>
+                    </div>
+                  )}
                   <button
                     type="button"
                     className="canvas-hero-btn-filled"
+                    disabled={isScanning}
                     onClick={handleStartScan}
                   >
                     <Sparkles size={16} />
@@ -1712,9 +1735,16 @@ export const App: React.FC = () => {
                     Scan and reclaim gigabytes from unused <code>node_modules</code>, Rust <code>target/</code>,
                     Python <code>.venv</code>, and build caches across your projects.
                   </p>
+                  {devPurgeSuccessMsg && (
+                    <div className="clean-success-banner" style={{ marginBottom: 14, borderColor: '#ef4444', color: '#fca5a5' }}>
+                      <AlertTriangle size={15} />
+                      <span>{devPurgeSuccessMsg}</span>
+                    </div>
+                  )}
                   <button
                     type="button"
                     className="canvas-hero-btn-filled"
+                    disabled={isScanning}
                     onClick={handleStartScan}
                   >
                     <Terminal size={16} />
@@ -1857,9 +1887,16 @@ export const App: React.FC = () => {
                     Identify duplicate files eating up space by comparing exact content hashes,
                     and reclaim storage with one click.
                   </p>
+                  {dupPurgeSuccessMsg && (
+                    <div className="clean-success-banner" style={{ marginBottom: 14, borderColor: '#ef4444', color: '#fca5a5' }}>
+                      <AlertTriangle size={15} />
+                      <span>{dupPurgeSuccessMsg}</span>
+                    </div>
+                  )}
                   <button
                     type="button"
                     className="canvas-hero-btn-filled"
+                    disabled={isScanning}
                     onClick={handleStartScan}
                   >
                     <Copy size={16} />
@@ -2037,9 +2074,16 @@ export const App: React.FC = () => {
                     Reclaim massive space from previous Windows installations (<code>Windows.old</code>),
                     stale driver staging, memory dumps, shader caches, and Recycle Bin.
                   </p>
+                  {deepPurgeSuccessMsg && (
+                    <div className="clean-success-banner" style={{ marginBottom: 14, borderColor: '#ef4444', color: '#fca5a5' }}>
+                      <AlertTriangle size={15} />
+                      <span>{deepPurgeSuccessMsg}</span>
+                    </div>
+                  )}
                   <button
                     type="button"
                     className="canvas-hero-btn-filled"
+                    disabled={isScanning}
                     onClick={handleStartScan}
                   >
                     <Trash2 size={16} />
@@ -2176,9 +2220,16 @@ export const App: React.FC = () => {
                   <p className="tool-hero-desc">
                     Reclaim gigabytes of storage by compressing bulky folders, datasets, and uncompressed files into standard ZIP archives or transparent Windows NTFS LZX blocks.
                   </p>
+                  {compressSuccessMsg && (
+                    <div className="clean-success-banner" style={{ marginBottom: 14, borderColor: '#ef4444', color: '#fca5a5' }}>
+                      <AlertTriangle size={15} />
+                      <span>{compressSuccessMsg}</span>
+                    </div>
+                  )}
                   <button
                     type="button"
                     className="canvas-hero-btn-filled"
+                    disabled={isScanning}
                     onClick={handleStartScan}
                   >
                     <Archive size={16} />
@@ -2333,6 +2384,8 @@ export const App: React.FC = () => {
             <MainContentView
               rootId={summary ? summary.root_id : null}
               isScanning={isCurrentViewScanning}
+              isAnyScanBusy={isScanning}
+              scanError={explorerErrorMsg}
               progress={progress}
               selectedPath={selectedPath}
               driveSyncKey={driveSyncKey}

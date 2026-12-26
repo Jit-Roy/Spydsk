@@ -402,6 +402,10 @@ fn insert_disk_subtree(
         state.nodes[dir_id].file_count = dir_files as u32;
         state.nodes[dir_id].dir_count = desc_dirs as u32;
 
+        let mut dir_children = std::mem::take(&mut state.nodes[dir_id].children);
+        dir_children.sort_by(|&a, &b| state.nodes[b].size.cmp(&state.nodes[a].size));
+        state.nodes[dir_id].children = dir_children;
+
         // Caller expects +1 dir for `dir_id` itself
         (dir_bytes, dir_files, desc_dirs + 1)
     } else if meta.is_file() {
@@ -605,7 +609,7 @@ pub fn upsert_paths_into_scan_state(
         }
     }
 
-    prune_paths_from_scan_state(state, category_cache, &existing_targets);
+    let pruned_res = prune_paths_from_scan_state(state, category_cache, &existing_targets);
 
     let mut path_to_id: HashMap<String, usize> = HashMap::with_capacity(state.nodes.len());
     for node in &state.nodes {
@@ -616,6 +620,7 @@ pub fn upsert_paths_into_scan_state(
 
     let mut ext_additions: HashMap<String, (u64, usize)> = HashMap::new();
     let mut added_any = false;
+    let mut modified_parents: HashSet<usize> = HashSet::new();
 
     for raw in existing_targets {
         let p = Path::new(&raw);
@@ -633,6 +638,7 @@ pub fn upsert_paths_into_scan_state(
             continue;
         }
         added_any = true;
+        modified_parents.insert(parent_id);
 
         let mut cur = Some(parent_id);
         while let Some(pid) = cur {
@@ -657,8 +663,16 @@ pub fn upsert_paths_into_scan_state(
         state.total_dirs = state.total_dirs.saturating_add(added_dirs);
     }
 
+    for pid in modified_parents {
+        if pid < state.nodes.len() {
+            let mut ch = std::mem::take(&mut state.nodes[pid].children);
+            ch.sort_by(|&a, &b| state.nodes[b].size.cmp(&state.nodes[a].size));
+            state.nodes[pid].children = ch;
+        }
+    }
+
     if !added_any {
-        return None;
+        return pruned_res.map(|(s, _)| s);
     }
 
     if !ext_additions.is_empty() {

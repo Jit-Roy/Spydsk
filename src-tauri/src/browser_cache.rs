@@ -1608,8 +1608,13 @@ fn collect_quick_clean_tier1_entries() -> Vec<(String, PathBuf)> {
     entries
 }
 
-pub fn scan_quick_clean_browser_caches() -> (u64, usize, String) {
-    let entries = collect_quick_clean_tier1_entries();
+pub fn scan_quick_clean_browser_caches(protected_lower: &[String]) -> (u64, usize, String) {
+    let entries: Vec<(String, PathBuf)> = collect_quick_clean_tier1_entries()
+        .into_iter()
+        .filter(|(_, p)| {
+            !crate::deep_clean::path_matches_protected(&p.to_string_lossy(), protected_lower)
+        })
+        .collect();
     let totals: (u64, usize) = entries
         .par_iter()
         .map(|(_, p)| {
@@ -1630,8 +1635,19 @@ pub fn scan_quick_clean_browser_caches() -> (u64, usize, String) {
     (totals.0, totals.1, display_path)
 }
 
-pub fn purge_quick_clean_browser_caches() -> (u64, usize, Vec<String>) {
-    let entries = collect_quick_clean_tier1_entries();
+pub fn purge_quick_clean_browser_caches(
+    excluded_lower: &HashSet<String>,
+    protected_lower: &[String],
+) -> (u64, usize, Vec<String>) {
+    let entries: Vec<(String, PathBuf)> = collect_quick_clean_tier1_entries()
+        .into_iter()
+        .filter(|(_, p)| {
+            let p_str = p.to_string_lossy().to_string();
+            let p_norm = crate::deep_clean::normalize_path_lower(&p_str);
+            !excluded_lower.contains(&p_norm)
+                && !crate::deep_clean::path_matches_protected(&p_str, protected_lower)
+        })
+        .collect();
     let results: Vec<(u64, usize, Option<String>)> = entries
         .into_par_iter()
         .map(|(_, p)| {
@@ -1659,8 +1675,16 @@ pub fn purge_quick_clean_browser_caches() -> (u64, usize, Vec<String>) {
 }
 
 #[tauri::command]
-pub fn list_quick_clean_browser_cache_children() -> Result<Vec<CategoryChildItem>, String> {
-    let entries = collect_quick_clean_tier1_entries();
+pub fn list_quick_clean_browser_cache_children(
+    protected_paths: Option<Vec<String>>,
+) -> Result<Vec<CategoryChildItem>, String> {
+    let prot_lower = crate::deep_clean::normalize_protected_rules(protected_paths);
+    let entries: Vec<(String, PathBuf)> = collect_quick_clean_tier1_entries()
+        .into_iter()
+        .filter(|(_, p)| {
+            !crate::deep_clean::path_matches_protected(&p.to_string_lossy(), &prot_lower)
+        })
+        .collect();
     let mut items: Vec<CategoryChildItem> = entries
         .into_par_iter()
         .filter_map(|(name, p)| {

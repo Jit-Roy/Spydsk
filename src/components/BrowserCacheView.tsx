@@ -281,9 +281,19 @@ export const BrowserCacheView: React.FC<BrowserCacheViewProps> = ({
               GPU shaders, and component archives across all browser profiles while protecting
               cookies and logins.
             </p>
+            {purgeResultMsg && (
+              <div
+                className="clean-success-banner"
+                style={{ marginBottom: 14, borderColor: '#ef4444', color: '#fca5a5' }}
+              >
+                <AlertTriangle size={15} />
+                <span>{purgeResultMsg}</span>
+              </div>
+            )}
             <button
               type="button"
               className="canvas-hero-btn-filled"
+              disabled={isScanning || isAnyScanBusy}
               onClick={onStartScan}
             >
               <Globe size={16} />

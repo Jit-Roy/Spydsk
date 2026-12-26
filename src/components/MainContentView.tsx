@@ -46,6 +46,8 @@ interface ScanTreeUpdatedPayload {
 interface MainContentViewProps {
   rootId: number | null;
   isScanning: boolean;
+  isAnyScanBusy?: boolean;
+  scanError?: string | null;
   progress: ScanProgress | null;
   selectedPath: string;
   driveSyncKey: string;
@@ -79,6 +81,8 @@ type SortField = 'name' | 'size' | 'percentage' | 'files' | 'folders' | 'modifie
 export const MainContentView: React.FC<MainContentViewProps> = ({
   rootId,
   isScanning,
+  isAnyScanBusy = false,
+  scanError = null,
   progress,
   selectedPath,
   driveSyncKey,
@@ -585,6 +589,10 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
 
   const handleRowClick = (node: FileNodeDto, e: React.MouseEvent) => {
     e.stopPropagation();
+    // Ensure a previously clicked chevron <button> does not keep focus and swallow row keyboard shortcuts
+    if (document.activeElement instanceof HTMLElement && document.activeElement.tagName === 'BUTTON') {
+      document.activeElement.blur();
+    }
     setSelectedPathState(node.path);
     setSelectedNode(node);
   };
@@ -595,6 +603,9 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
   ) => {
     e.preventDefault();
     e.stopPropagation();
+    if (document.activeElement instanceof HTMLElement && document.activeElement.tagName === 'BUTTON') {
+      document.activeElement.blur();
+    }
     setSelectedPathState(node.path);
     setSelectedNode(node as FileNodeDto);
 
@@ -1257,9 +1268,18 @@ export const MainContentView: React.FC<MainContentViewProps> = ({
             <p className="standby-hero-desc">
               Click the button below to start searching for files.
             </p>
+            {scanError && (
+              <div
+                className="clean-success-banner"
+                style={{ marginBottom: 14, borderColor: '#ef4444', color: '#fca5a5' }}
+              >
+                <span>{scanError}</span>
+              </div>
+            )}
             <button
               type="button"
               className="canvas-hero-btn-filled"
+              disabled={isScanning || isAnyScanBusy}
               onClick={onStartScan}
             >
               <Search size={16} />

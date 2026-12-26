@@ -447,19 +447,29 @@ fn scan_fixed_category(
             continue;
         }
         let key = normalize_path_lower(&p_str);
-        if !seen_paths.insert(key) {
+        if !seen_paths.insert(key.clone()) {
             continue;
         }
         active_path_strings.push(p_str.clone());
 
         if spec.id == "recycle_bin" {
             let dl = p_str.chars().next().unwrap_or('C').to_ascii_uppercase();
-            let (sz, cnt) = query_recycle_bin_drive(dl);
-            total_size += sz;
-            total_files += cnt;
-            if sz > 0 || cnt > 0 {
-                children.extend(collect_direct_children(p, 2, false, protected_lower));
+            let rb_prefix = format!("{}\\", key);
+            let has_protected_descendant = protected_lower
+                .iter()
+                .any(|pr| pr == &key || pr.starts_with(&rb_prefix));
+            let direct = collect_direct_children(p, 2, false, protected_lower);
+            if has_protected_descendant {
+                for c in &direct {
+                    total_size += c.size_bytes;
+                    total_files += c.file_count;
+                }
+            } else {
+                let (sz, cnt) = query_recycle_bin_drive(dl);
+                total_size += sz;
+                total_files += cnt;
             }
+            children.extend(direct);
         } else if spec.thumbcache_only {
             let direct = collect_direct_children(p, 1, true, protected_lower);
             for item in direct {
@@ -1374,17 +1384,34 @@ where
         if cat_id == "recycle_bin" {
             let bin_path = PathBuf::from(format!("{}:\\$Recycle.Bin", drive_letter));
             let bin_str = bin_path.to_string_lossy().to_string();
+            let bin_norm = normalize_path_lower(&bin_str);
+            let bin_prefix = format!("{}\\", bin_norm);
             if path_matches_protected(&bin_str, &protected_lower)
-                || excluded_set.contains(&normalize_path_lower(&bin_str))
+                || excluded_set.contains(&bin_norm)
             {
                 continue;
             }
-            let (before_sz, before_cnt) = query_recycle_bin_drive(drive_letter);
-            if before_cnt > 0 && empty_recycle_bin_drive(drive_letter) {
-                let (after_sz, after_cnt) = query_recycle_bin_drive(drive_letter);
-                total_freed += before_sz.saturating_sub(after_sz);
-                total_removed += before_cnt.saturating_sub(after_cnt);
-                purged_paths.push(bin_str);
+            let has_child_exclusions = excluded_set.iter().any(|e| e.starts_with(&bin_prefix))
+                || protected_lower
+                    .iter()
+                    .any(|pr| pr.starts_with(&bin_prefix));
+            if has_child_exclusions {
+                // Do not call SHEmptyRecycleBinW when specific Recycle Bin children are excluded/protected
+                let (f, c) =
+                    purge_dir_contents_filtered_fn(&bin_path, &excluded_set, &protected_lower);
+                total_freed += f;
+                total_removed += c;
+                if c > 0 {
+                    purged_paths.push(bin_str);
+                }
+            } else {
+                let (before_sz, before_cnt) = query_recycle_bin_drive(drive_letter);
+                if before_cnt > 0 && empty_recycle_bin_drive(drive_letter) {
+                    let (after_sz, after_cnt) = query_recycle_bin_drive(drive_letter);
+                    total_freed += before_sz.saturating_sub(after_sz);
+                    total_removed += before_cnt.saturating_sub(after_cnt);
+                    purged_paths.push(bin_str);
+                }
             }
             continue;
         }

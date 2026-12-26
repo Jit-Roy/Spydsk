@@ -193,6 +193,8 @@ pub struct SpaceSaverCompressOptions {
     pub paths: Vec<String>,
     pub mode: String,
     pub remove_original: bool,
+    #[serde(default)]
+    pub protected_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

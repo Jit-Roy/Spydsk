@@ -185,6 +185,7 @@ export interface SpaceSaverCompressOptions {
   paths: string[];
   mode: 'zip' | 'compact';
   remove_original: boolean;
+  protected_paths?: string[];
 }
 
 export interface SpaceSaverCompressResult {

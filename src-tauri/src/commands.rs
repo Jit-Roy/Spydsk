@@ -956,6 +956,7 @@ pub fn paste_file(
                 copy_dir_recursive(src, &target_path)?;
                 clear_readonly_recursive(src);
                 if let Err(e) = std::fs::remove_dir_all(src) {
+                    clear_readonly_recursive(&target_path);
                     let _ = std::fs::remove_dir_all(&target_path);
                     return Err(format!("Failed to remove source folder after move: {}", e));
                 }
@@ -963,6 +964,7 @@ pub fn paste_file(
                 std::fs::copy(src, &target_path).map_err(|e| e.to_string())?;
                 clear_readonly_recursive(src);
                 if let Err(e) = std::fs::remove_file(src) {
+                    clear_readonly_recursive(&target_path);
                     let _ = std::fs::remove_file(&target_path);
                     return Err(format!("Failed to remove source file after move: {}", e));
                 }
@@ -1354,22 +1356,20 @@ fn quick_clean_scan_blocking(
         .map(|spec| {
             if spec.id == "browser_cache" {
                 let (cat_size, cat_files, display_path) =
-                    crate::browser_cache::scan_quick_clean_browser_caches();
-                let is_prot = !display_path.is_empty()
-                    && crate::deep_clean::path_matches_protected(&display_path, protected_lower);
+                    crate::browser_cache::scan_quick_clean_browser_caches(protected_lower);
                 return CleanCategoryItem {
                     id: spec.id.to_string(),
                     name: spec.name.to_string(),
                     description: spec.description.to_string(),
                     path: display_path.clone(),
-                    paths: if is_prot || display_path.is_empty() {
+                    paths: if display_path.is_empty() {
                         Vec::new()
                     } else {
                         vec![display_path]
                     },
-                    size_bytes: if is_prot { 0 } else { cat_size },
-                    file_count: if is_prot { 0 } else { cat_files },
-                    is_selected: if is_prot { false } else { spec.is_selected },
+                    size_bytes: cat_size,
+                    file_count: cat_files,
+                    is_selected: spec.is_selected && cat_size > 0,
                     is_safe: spec.is_safe,
                 };
             }
@@ -1381,7 +1381,12 @@ fn quick_clean_scan_blocking(
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_else(|| format!("{}:\\$Recycle.Bin", drive_letter));
                 let is_prot = crate::deep_clean::path_matches_protected(&rb_path, protected_lower);
-                let (sz, cnt) = if is_prot {
+                let rb_norm = crate::deep_clean::normalize_path_lower(&rb_path);
+                let rb_prefix = format!("{}\\", rb_norm);
+                let has_child_prot = protected_lower
+                    .iter()
+                    .any(|pr| pr.starts_with(&rb_prefix));
+                let (sz, cnt) = if is_prot || has_child_prot {
                     (0, 0)
                 } else {
                     crate::deep_clean::query_recycle_bin_drive(drive_letter)
@@ -1529,24 +1534,48 @@ pub async fn quick_clean_purge(
                     total_removed += c1 + c2;
                 }
                 "browser_cache" => {
-                    let (f, c, touched) = crate::browser_cache::purge_quick_clean_browser_caches();
+                    let (f, c, touched) = crate::browser_cache::purge_quick_clean_browser_caches(
+                        &excl_set,
+                        &prot_lower,
+                    );
                     purged_roots.extend(touched);
                     total_freed += f;
                     total_removed += c;
                 }
                 "recycle_bin" => {
                     let root = format!("{}:\\$Recycle.Bin", drive_letter);
+                    let root_norm = crate::deep_clean::normalize_path_lower(&root);
+                    let root_prefix = format!("{}\\", root_norm);
                     if !crate::deep_clean::path_matches_protected(&root, &prot_lower)
-                        && !excl_set.contains(&crate::deep_clean::normalize_path_lower(&root))
+                        && !excl_set.contains(&root_norm)
                     {
-                        let (before_sz, before_cnt) =
-                            crate::deep_clean::query_recycle_bin_drive(drive_letter);
-                        if before_cnt > 0 && crate::deep_clean::empty_recycle_bin_drive(drive_letter) {
-                            let (after_sz, after_cnt) =
+                        let has_child_exclusions = excl_set
+                            .iter()
+                            .any(|e| e.starts_with(&root_prefix))
+                            || prot_lower.iter().any(|pr| pr.starts_with(&root_prefix));
+                        if has_child_exclusions {
+                            let (f, c) = purge_dir_contents_filtered(
+                                std::path::Path::new(&root),
+                                &excl_set,
+                                &prot_lower,
+                            );
+                            if c > 0 {
+                                purged_roots.push(root);
+                            }
+                            total_freed += f;
+                            total_removed += c;
+                        } else {
+                            let (before_sz, before_cnt) =
                                 crate::deep_clean::query_recycle_bin_drive(drive_letter);
-                            purged_roots.push(root);
-                            total_freed += before_sz.saturating_sub(after_sz);
-                            total_removed += before_cnt.saturating_sub(after_cnt);
+                            if before_cnt > 0
+                                && crate::deep_clean::empty_recycle_bin_drive(drive_letter)
+                            {
+                                let (after_sz, after_cnt) =
+                                    crate::deep_clean::query_recycle_bin_drive(drive_letter);
+                                purged_roots.push(root);
+                                total_freed += before_sz.saturating_sub(after_sz);
+                                total_removed += before_cnt.saturating_sub(after_cnt);
+                            }
                         }
                     }
                 }
@@ -2465,6 +2494,78 @@ pub async fn purge_specific_paths(
     Ok((freed, count))
 }
 
+fn measure_dir_for_space_saver(
+    path: &std::path::Path,
+    max_depth: usize,
+    protected_lower: &[String],
+) -> (u64, usize, bool) {
+    if !path.exists() || is_reparse_or_symlink(path) {
+        return (0, 0, false);
+    }
+    if crate::deep_clean::path_matches_protected(&path.to_string_lossy(), protected_lower) {
+        return (0, 0, true);
+    }
+    let mut total_size = 0u64;
+    let mut total_count = 0usize;
+    let mut has_protected = false;
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let ep = entry.path();
+            if is_reparse_or_symlink(&ep) {
+                continue;
+            }
+            if crate::deep_clean::path_matches_protected(&ep.to_string_lossy(), protected_lower) {
+                has_protected = true;
+                continue;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&ep) {
+                if meta.is_file() {
+                    total_size += meta.len();
+                    total_count += 1;
+                } else if meta.is_dir() && max_depth > 0 {
+                    let (s, c, child_prot) =
+                        measure_dir_for_space_saver(&ep, max_depth - 1, protected_lower);
+                    total_size += s;
+                    total_count += c;
+                    if child_prot {
+                        has_protected = true;
+                    }
+                }
+            }
+        }
+    }
+    (total_size, total_count, has_protected)
+}
+
+fn dir_contains_protected(
+    path: &std::path::Path,
+    max_depth: usize,
+    protected_lower: &[String],
+) -> bool {
+    if protected_lower.is_empty() || max_depth == 0 {
+        return false;
+    }
+    if crate::deep_clean::path_matches_protected(&path.to_string_lossy(), protected_lower) {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let ep = entry.path();
+        if is_reparse_or_symlink(&ep) {
+            continue;
+        }
+        if crate::deep_clean::path_matches_protected(&ep.to_string_lossy(), protected_lower) {
+            return true;
+        }
+        if ep.is_dir() && dir_contains_protected(&ep, max_depth - 1, protected_lower) {
+            return true;
+        }
+    }
+    false
+}
+
 fn find_space_saver_candidates(
     root: &std::path::Path,
     max_depth: usize,
@@ -2517,8 +2618,9 @@ fn find_space_saver_candidates(
 
         if meta.is_dir() {
             if current_depth <= 3 {
-                let (dir_size, dir_files) = get_dir_size_and_count_recursive(&path);
-                if dir_size >= 40 * 1024 * 1024 && dir_files > 3 {
+                let (dir_size, dir_files, has_protected) =
+                    measure_dir_for_space_saver(&path, 32, protected_lower);
+                if dir_size >= 40 * 1024 * 1024 && dir_files > 3 && !has_protected {
                     let ratio_pct = 50u32;
                     let savings = (dir_size * ratio_pct as u64) / 100;
                     results.push(crate::models::SpaceSaverItem {
@@ -2534,6 +2636,10 @@ fn find_space_saver_candidates(
                         file_count: dir_files,
                         is_selected: true,
                     });
+                    continue;
+                }
+                // Skip descending into small folders that cannot possibly contain >=15 MB files
+                if dir_size < 15 * 1024 * 1024 {
                     continue;
                 }
             }
@@ -2736,6 +2842,13 @@ pub async fn space_saver_compress(
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+            let prot_lower = crate::deep_clean::normalize_protected_rules(
+                if options.protected_paths.is_empty() {
+                    None
+                } else {
+                    Some(options.protected_paths.clone())
+                },
+            );
             let mut processed_count = 0usize;
             let mut original_bytes = 0u64;
             let mut final_bytes = 0u64;
@@ -2748,11 +2861,16 @@ pub async fn space_saver_compress(
                 let Ok(meta) = std::fs::symlink_metadata(p) else {
                     continue;
                 };
-                if is_reparse_or_symlink(p) {
+                if is_reparse_or_symlink(p)
+                    || crate::deep_clean::path_matches_protected(path_str, &prot_lower)
+                {
                     continue;
                 }
 
                 let is_dir = meta.is_dir();
+                if is_dir && dir_contains_protected(p, 32, &prot_lower) {
+                    continue;
+                }
                 let orig_sz = if is_dir {
                     let (sz, _) = get_dir_size_and_count_recursive(p);
                     sz
