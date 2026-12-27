@@ -816,6 +816,37 @@ export const App: React.FC = () => {
     }
   };
 
+  const toggleChildBatchSelection = (
+    mode: AppMode,
+    isParentSelected: boolean,
+    children: CategoryChildItem[],
+    select: boolean
+  ) => {
+    const eligible = children.filter((c) => !isPathProtected(c.path));
+    if (eligible.length === 0) return;
+    if (isParentSelected) {
+      setExcludedChildPaths((prev) => {
+        const next = { ...prev };
+        eligible.forEach((c) => {
+          const key = childSelKey(mode, c.path);
+          if (select) delete next[key];
+          else next[key] = true;
+        });
+        return next;
+      });
+    } else {
+      setSelectedChildPaths((prev) => {
+        const next = { ...prev };
+        eligible.forEach((c) => {
+          const key = childSelKey(mode, c.path);
+          if (select) next[key] = true;
+          else delete next[key];
+        });
+        return next;
+      });
+    }
+  };
+
   // Purge selected quick clean categories & specific children
   const handlePurgeQuickClean = async () => {
     if (isPurging || !quickCleanResult) return;
@@ -1736,6 +1767,9 @@ export const App: React.FC = () => {
                             : !!selectedChildPaths[childSelKey('quick_clean', child.path)])
                         }
                         onToggleChild={(child) => toggleChildSelection('quick_clean', isParentSelected, child)}
+                        onToggleChildBatch={(batch, select) =>
+                          toggleChildBatchSelection('quick_clean', isParentSelected, batch, select)
+                        }
                       />
                     );
                   })}
@@ -1914,6 +1948,9 @@ export const App: React.FC = () => {
                               : !!selectedChildPaths[childSelKey('dev_clean', child.path)])
                           }
                           onToggleChild={(child) => toggleChildSelection('dev_clean', isParentSelected, child)}
+                          onToggleChildBatch={(batch, select) =>
+                            toggleChildBatchSelection('dev_clean', isParentSelected, batch, select)
+                          }
                         />
                       );
                     })
@@ -2252,6 +2289,9 @@ export const App: React.FC = () => {
                             : !!selectedChildPaths[childSelKey('deep_clean', child.path)])
                         }
                         onToggleChild={(child) => toggleChildSelection('deep_clean', isParentSelected, child)}
+                        onToggleChildBatch={(batch, select) =>
+                          toggleChildBatchSelection('deep_clean', isParentSelected, batch, select)
+                        }
                       />
                     );
                   })}
@@ -2375,43 +2415,139 @@ export const App: React.FC = () => {
                 {renderStatusBanner(compressSuccessMsg)}
 
                 <div className="clean-items-scroll">
-                  {spaceSaverResult.items.map((item) => {
-                    const itemProtected = isPathProtected(item.path);
-                    return (
-                      <FolderCard
-                        key={item.id}
-                        itemKey={`space_saver_${item.id}`}
-                        title={item.name}
-                        path={item.path}
-                        icon={
-                          item.is_dir ? (
-                            <Folder size={15} className="folder-icon" />
-                          ) : (
-                            <File size={15} className="clean-file-icon" />
-                          )
-                        }
-                        badges={
-                          <>
-                            <span className="clean-ratio-badge">-{item.compression_ratio_pct}%</span>
-                            {itemProtected && <span className="clean-ratio-badge">Protected</span>}
-                          </>
-                        }
-                        sizeText={formatBytes(item.original_size_bytes)}
-                        subText={`Save ~${formatBytes(item.estimated_savings_bytes)}`}
-                        isSelected={!itemProtected && !!selectedSpaceSaverItems[item.id]}
-                        isEmpty={itemProtected}
-                        canExpand={item.is_dir && !!item.path}
-                        reserveChevronSpace={true}
-                        isExpanded={!!expandedCategories[`space_${item.id}`]}
-                        isLoadingChildren={!!loadingChildren[`space_${item.id}`]}
-                        emptyChildrenText="No subfolders found"
-                        onSelect={() => toggleSpaceSaverItem(item.id, item.path)}
-                        onToggleExpand={() => toggleExpandCategory('space_saver', `space_${item.id}`, item.path)}
-                        childrenItems={categoryChildren[`space_${item.id}`] || []}
-                        isChildSelected={() => !itemProtected && !!selectedSpaceSaverItems[item.id]}
-                      />
+                  {(() => {
+                    const folderItems = spaceSaverResult.items.filter((item) => item.is_dir);
+                    const fileItems = spaceSaverResult.items.filter((item) => !item.is_dir);
+                    const fileItemByPath = new Map(fileItems.map((f) => [f.path, f]));
+                    const eligibleFiles = fileItems.filter((f) => !isPathProtected(f.path));
+                    const allFilesProtected = fileItems.length > 0 && eligibleFiles.length === 0;
+                    const anyFileSelected = eligibleFiles.some((f) => !!selectedSpaceSaverItems[f.id]);
+                    const allFilesSelected =
+                      eligibleFiles.length > 0 &&
+                      eligibleFiles.every((f) => !!selectedSpaceSaverItems[f.id]);
+                    const totalFileOrig = fileItems.reduce((s, f) => s + f.original_size_bytes, 0);
+                    const totalFileEstSavings = fileItems.reduce(
+                      (s, f) => s + f.estimated_savings_bytes,
+                      0
                     );
-                  })}
+                    const avgFileRatioPct =
+                      totalFileOrig > 0
+                        ? Math.round((totalFileEstSavings * 100) / totalFileOrig)
+                        : 0;
+                    const driveLabel = selectedPath.replace(/\\+$/, '') || selectedPath;
+                    const fileChildren: CategoryChildItem[] = fileItems.map((f) => ({
+                      name: f.name,
+                      path: f.path,
+                      is_dir: false,
+                      size_bytes: f.original_size_bytes,
+                      file_count: 1,
+                    }));
+
+                    return (
+                      <>
+                        {fileItems.length > 0 && (
+                          <FolderCard
+                            key="space_saver_files_stack"
+                            itemKey="space_saver_files_stack"
+                            title={`[${fileItems.length} Files in ${driveLabel}]`}
+                            description="All individual compressible files grouped together"
+                            icon={<File size={15} className="file-icon" />}
+                            badges={
+                              <>
+                                {avgFileRatioPct > 0 && (
+                                  <span className="clean-ratio-badge">-{avgFileRatioPct}% avg</span>
+                                )}
+                                {allFilesProtected && (
+                                  <span className="clean-ratio-badge">Protected</span>
+                                )}
+                              </>
+                            }
+                            sizeText={formatBytes(totalFileOrig)}
+                            subText={`Save ~${formatBytes(totalFileEstSavings)}`}
+                            isSelected={anyFileSelected}
+                            isEmpty={allFilesProtected}
+                            canExpand={true}
+                            reserveChevronSpace={true}
+                            isExpanded={!!expandedCategories['space_files_stack']}
+                            onSelect={() => {
+                              if (eligibleFiles.length === 0) return;
+                              const nextVal = !allFilesSelected;
+                              setSelectedSpaceSaverItems((prev) => {
+                                const next = { ...prev };
+                                eligibleFiles.forEach((f) => {
+                                  if (nextVal) next[f.id] = true;
+                                  else delete next[f.id];
+                                });
+                                return next;
+                              });
+                            }}
+                            onToggleExpand={() =>
+                              setExpandedCategories((prev) => ({
+                                ...prev,
+                                space_files_stack: !prev.space_files_stack,
+                              }))
+                            }
+                            childrenItems={fileChildren}
+                            isChildSelected={(child) => {
+                              const match = fileItemByPath.get(child.path);
+                              return (
+                                !!match &&
+                                !isPathProtected(match.path) &&
+                                !!selectedSpaceSaverItems[match.id]
+                              );
+                            }}
+                            onToggleChild={(child) => {
+                              const match = fileItemByPath.get(child.path);
+                              if (match) toggleSpaceSaverItem(match.id, match.path);
+                            }}
+                            onDoubleClickChild={(child) => {
+                              void invoke('open_in_explorer', { path: child.path });
+                            }}
+                          />
+                        )}
+
+                        {folderItems.map((item) => {
+                          const itemProtected = isPathProtected(item.path);
+                          return (
+                            <FolderCard
+                              key={item.id}
+                              itemKey={`space_saver_${item.id}`}
+                              title={item.name}
+                              path={item.path}
+                              icon={<Folder size={15} className="folder-icon" />}
+                              badges={
+                                <>
+                                  <span className="clean-ratio-badge">
+                                    -{item.compression_ratio_pct}%
+                                  </span>
+                                  {itemProtected && (
+                                    <span className="clean-ratio-badge">Protected</span>
+                                  )}
+                                </>
+                              }
+                              sizeText={formatBytes(item.original_size_bytes)}
+                              subText={`Save ~${formatBytes(item.estimated_savings_bytes)}`}
+                              isSelected={!itemProtected && !!selectedSpaceSaverItems[item.id]}
+                              isEmpty={itemProtected}
+                              canExpand={item.is_dir && !!item.path}
+                              reserveChevronSpace={true}
+                              isExpanded={!!expandedCategories[`space_${item.id}`]}
+                              isLoadingChildren={!!loadingChildren[`space_${item.id}`]}
+                              emptyChildrenText="No subfolders found"
+                              onSelect={() => toggleSpaceSaverItem(item.id, item.path)}
+                              onToggleExpand={() =>
+                                toggleExpandCategory('space_saver', `space_${item.id}`, item.path)
+                              }
+                              childrenItems={categoryChildren[`space_${item.id}`] || []}
+                              isChildSelected={() =>
+                                !itemProtected && !!selectedSpaceSaverItems[item.id]
+                              }
+                            />
+                          );
+                        })}
+                      </>
+                    );
+                  })()}
                 </div>
               </div>
             )}

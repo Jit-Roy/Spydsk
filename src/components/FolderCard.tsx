@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { ChevronDown, ChevronRight, File, Folder, Loader2 } from 'lucide-react';
 import { CategoryChildItem } from '../types';
 import { handleKeyboardActivate } from '../utils';
@@ -29,6 +29,7 @@ export interface FolderCardProps {
   childrenItems?: CategoryChildItem[];
   isChildSelected?: (child: CategoryChildItem) => boolean;
   onToggleChild?: (child: CategoryChildItem) => void;
+  onToggleChildBatch?: (children: CategoryChildItem[], select: boolean) => void;
   onDoubleClickChild?: (child: CategoryChildItem) => void;
   scanUnitFormat?: 'adaptive' | 'iec';
 }
@@ -38,6 +39,7 @@ export interface FolderCardProps {
  * and granular child row rendering.
  */
 export const FolderCard: React.FC<FolderCardProps> = ({
+  itemKey,
   title,
   description,
   path,
@@ -61,14 +63,86 @@ export const FolderCard: React.FC<FolderCardProps> = ({
   childrenItems = [],
   isChildSelected,
   onToggleChild,
+  onToggleChildBatch,
   onDoubleClickChild,
   scanUnitFormat,
 }) => {
   const showChevronSpacer = reserveChevronSpace ?? !!onToggleExpand;
+  const [filesStackExpanded, setFilesStackExpanded] = useState(false);
+
+  useEffect(() => {
+    setFilesStackExpanded(false);
+  }, [itemKey]);
 
   const handleChevronClick = (e: React.MouseEvent) => {
     e.stopPropagation();
     onToggleExpand?.();
+  };
+
+  const childFolders = childrenItems.filter((c) => c.is_dir);
+  const childFiles = childrenItems.filter((c) => !c.is_dir);
+  const showFileStackGroup = childFolders.length > 0 && childFiles.length > 0;
+  const totalFilesBytes = childFiles.reduce((sum, f) => sum + f.size_bytes, 0);
+  const allFilesSelected =
+    childFiles.length > 0 &&
+    (isChildSelected ? childFiles.every((f) => isChildSelected(f)) : false);
+  const anyFileSelected =
+    childFiles.length > 0 &&
+    (isChildSelected ? childFiles.some((f) => isChildSelected(f)) : false);
+
+  const handleToggleFilesStackSelection = () => {
+    if (onToggleChildBatch) {
+      onToggleChildBatch(childFiles, !allFilesSelected);
+    } else if (onToggleChild) {
+      const targetState = !allFilesSelected;
+      childFiles.forEach((f) => {
+        const cur = isChildSelected ? isChildSelected(f) : false;
+        if (cur !== targetState) onToggleChild(f);
+      });
+    }
+  };
+
+  const renderChildRow = (child: CategoryChildItem, nested = false) => {
+    const childSelected = isChildSelected ? isChildSelected(child) : false;
+    return (
+      <div
+        key={child.path}
+        role="button"
+        tabIndex={0}
+        className={`clean-child-row ${childSelected ? 'selected-row' : ''}`}
+        style={nested ? { paddingLeft: 32 } : undefined}
+        title={child.path}
+        onClick={(e) => {
+          e.stopPropagation();
+          onToggleChild?.(child);
+        }}
+        onKeyDown={(e) => handleKeyboardActivate(e, () => onToggleChild?.(child))}
+        onDoubleClick={(e) => {
+          e.stopPropagation();
+          onDoubleClickChild?.(child);
+        }}
+      >
+        <div className="clean-child-left">
+          {child.is_dir ? (
+            <Folder size={14} className="folder-icon" />
+          ) : (
+            <File size={14} className="clean-file-icon" />
+          )}
+          <span className="clean-child-name">{child.name}</span>
+          <span className="clean-child-path">{child.path}</span>
+        </div>
+        <div className="clean-child-right">
+          <span className="clean-child-size">
+            {formatBytes(child.size_bytes, scanUnitFormat)}
+          </span>
+          {child.is_dir && child.file_count > 0 && (
+            <span className="clean-child-count">
+              {child.file_count.toLocaleString()} files
+            </span>
+          )}
+        </div>
+      </div>
+    );
   };
 
   const cardClasses = [
@@ -138,48 +212,53 @@ export const FolderCard: React.FC<FolderCardProps> = ({
             <div className="clean-child-status">
               <span>{emptyChildrenText}</span>
             </div>
-          ) : (
-            childrenItems.map((child) => {
-              const childSelected = isChildSelected ? isChildSelected(child) : false;
-              return (
-                <div
-                  key={child.path}
-                  role="button"
-                  tabIndex={0}
-                  className={`clean-child-row ${childSelected ? 'selected-row' : ''}`}
-                  title={child.path}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onToggleChild?.(child);
-                  }}
-                  onKeyDown={(e) => handleKeyboardActivate(e, () => onToggleChild?.(child))}
-                  onDoubleClick={(e) => {
-                    e.stopPropagation();
-                    onDoubleClickChild?.(child);
-                  }}
-                >
-                  <div className="clean-child-left">
-                    {child.is_dir ? (
-                      <Folder size={14} className="folder-icon" />
-                    ) : (
-                      <File size={14} className="clean-file-icon" />
-                    )}
-                    <span className="clean-child-name">{child.name}</span>
-                    <span className="clean-child-path">{child.path}</span>
-                  </div>
-                  <div className="clean-child-right">
-                    <span className="clean-child-size">
-                      {formatBytes(child.size_bytes, scanUnitFormat)}
-                    </span>
-                    {child.is_dir && child.file_count > 0 && (
-                      <span className="clean-child-count">
-                        {child.file_count.toLocaleString()} files
-                      </span>
-                    )}
-                  </div>
+          ) : showFileStackGroup ? (
+            <>
+              <div
+                role="button"
+                tabIndex={0}
+                className={`clean-child-row ${anyFileSelected ? 'selected-row' : ''}`}
+                title={`[${childFiles.length} Files in ${title}]`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleToggleFilesStackSelection();
+                }}
+                onKeyDown={(e) => handleKeyboardActivate(e, handleToggleFilesStackSelection)}
+              >
+                <div className="clean-child-left">
+                  <button
+                    type="button"
+                    className="clean-chevron-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setFilesStackExpanded((prev) => !prev);
+                    }}
+                    title={filesStackExpanded ? 'Collapse files' : 'Expand files'}
+                  >
+                    {filesStackExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  </button>
+                  <span className="file-stack-name" style={{ fontSize: '12.5px' }}>
+                    [{childFiles.length} Files in {title}]
+                  </span>
                 </div>
-              );
-            })
+                <div className="clean-child-right">
+                  <span className="clean-child-size">
+                    {formatBytes(totalFilesBytes, scanUnitFormat)}
+                  </span>
+                  <span className="clean-child-count">
+                    {childFiles.length.toLocaleString()} files
+                  </span>
+                </div>
+              </div>
+
+              {filesStackExpanded && childFiles.map((f) => renderChildRow(f, true))}
+              {childFolders.map((dir) => renderChildRow(dir, false))}
+            </>
+          ) : (
+            <>
+              {childFolders.map((dir) => renderChildRow(dir, false))}
+              {childFiles.map((f) => renderChildRow(f, false))}
+            </>
           )}
         </div>
       )}
