@@ -1620,22 +1620,11 @@ pub async fn deep_clean_scan(
     drive: String,
     protected_paths: Option<Vec<String>>,
 ) -> Result<QuickCleanResult, String> {
-    let drive_key = normalize_drive_key(&drive);
-    let cached_scan_lock = state
-        .drive_caches
-        .read()
-        .ok()
-        .and_then(|caches| caches.get(&drive_key).map(|c| Arc::clone(&c.scan_state)));
     let deep_cache = Arc::clone(&state.deep_clean_cache);
     let prot = protected_paths.unwrap_or_default();
 
     tauri::async_runtime::spawn_blocking(move || {
-        if let Some(scan_lock) = cached_scan_lock {
-            if let Ok(guard) = scan_lock.read() {
-                return crate::deep_clean::run_deep_clean_scan(&drive, &prot, Some(&guard), &deep_cache);
-            }
-        }
-        crate::deep_clean::run_deep_clean_scan(&drive, &prot, None, &deep_cache)
+        crate::deep_clean::run_deep_clean_scan(&drive, &prot, &deep_cache)
     })
     .await
     .map_err(|e| format!("Deep clean scan failed: {}", e))
@@ -1708,18 +1697,19 @@ fn has_project_marker(dir: &std::path::Path) -> bool {
 }
 
 #[cfg(windows)]
-fn find_dev_artifacts(
+fn collect_dev_artifact_candidates(
     current_path: &std::path::Path,
     max_depth: usize,
     current_depth: usize,
     protected_lower: &[String],
-    results: &mut Vec<crate::models::DevCleanItem>,
-) {
-    if current_depth > max_depth || !current_path.exists() {
-        return;
+) -> Vec<(String, String, String, bool)> {
+    if current_depth > max_depth {
+        return Vec::new();
     }
-    if crate::deep_clean::path_matches_protected(&current_path.to_string_lossy(), protected_lower) {
-        return;
+    if !protected_lower.is_empty()
+        && crate::deep_clean::path_matches_protected(&current_path.to_string_lossy(), protected_lower)
+    {
+        return Vec::new();
     }
 
     let search_pattern = format!("{}\\*", current_path.to_string_lossy().trim_end_matches(['\\', '/']));
@@ -1739,10 +1729,17 @@ fn find_dev_artifacts(
     };
 
     if handle == INVALID_HANDLE_VALUE {
-        return;
+        return Vec::new();
     }
 
+    let has_prot = !protected_lower.is_empty();
+    let mut marker_cached: Option<bool> = None;
+    let mut candidates = Vec::new();
     let mut subdirs_to_recurse = Vec::new();
+    let parent_name = current_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Project".to_string());
 
     loop {
         let name_len = find_data.cFileName.iter().position(|&c| c == 0).unwrap_or(find_data.cFileName.len());
@@ -1758,7 +1755,7 @@ fn find_dev_artifacts(
                 if let Ok(name) = String::from_utf16(&find_data.cFileName[..name_len]) {
                     let sub_path = current_path.join(&name);
                     let sub_str = sub_path.to_string_lossy().to_string();
-                    if crate::deep_clean::path_matches_protected(&sub_str, protected_lower) {
+                    if has_prot && crate::deep_clean::path_matches_protected(&sub_str, protected_lower) {
                         if unsafe { FindNextFileW(handle, &mut find_data) } == 0 {
                             break;
                         }
@@ -1766,33 +1763,28 @@ fn find_dev_artifacts(
                     }
                     let name_lower = name.to_lowercase();
 
-                    let is_generic_build_dir = matches!(name_lower.as_str(), "target" | "dist" | "build");
                     let is_unmistakable_artifact = matches!(
                         name_lower.as_str(),
                         "node_modules" | ".venv" | "venv" | "__pycache__" | ".next" | ".nuxt" | ".gradle" | ".dart_tool"
                     );
+                    let is_generic_build_dir =
+                        !is_unmistakable_artifact && matches!(name_lower.as_str(), "target" | "dist" | "build");
                     let is_dev_artifact = is_unmistakable_artifact
-                        || (is_generic_build_dir && has_project_marker(current_path));
+                        || (is_generic_build_dir
+                            && *marker_cached.get_or_insert_with(|| has_project_marker(current_path)));
 
                     if is_dev_artifact {
-                        let (size, count) = fast_win32_scan_dir(&sub_str, 10, 0);
-                        if size > 0 {
-                            let parent_name = current_path
-                                .file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_else(|| "Project".to_string());
-
-                            results.push(crate::models::DevCleanItem {
-                                id: sub_str.clone(),
-                                project_name: parent_name,
-                                artifact_type: name,
-                                path: sub_str,
-                                size_bytes: size,
-                                file_count: count,
-                                is_selected: is_unmistakable_artifact,
-                            });
-                        }
-                    } else if !name_lower.starts_with('.') && name_lower != "$recycle.bin" && name_lower != "system volume information" && name_lower != "windows" && name_lower != "program files" && name_lower != "program files (x86)" && name_lower != "programdata" && name_lower != "appdata" {
+                        candidates.push((sub_str, parent_name.clone(), name, is_unmistakable_artifact));
+                    } else if current_depth < max_depth
+                        && !name_lower.starts_with('.')
+                        && name_lower != "$recycle.bin"
+                        && name_lower != "system volume information"
+                        && name_lower != "windows"
+                        && name_lower != "program files"
+                        && name_lower != "program files (x86)"
+                        && name_lower != "programdata"
+                        && name_lower != "appdata"
+                    {
                         subdirs_to_recurse.push(sub_path);
                     }
                 }
@@ -1808,9 +1800,57 @@ fn find_dev_artifacts(
         FindClose(handle);
     }
 
-    for sub in subdirs_to_recurse {
-        find_dev_artifacts(&sub, max_depth, current_depth + 1, protected_lower, results);
+    if current_depth <= 3 && subdirs_to_recurse.len() > 1 {
+        let par_found: Vec<(String, String, String, bool)> = subdirs_to_recurse
+            .into_par_iter()
+            .flat_map(|sub| {
+                collect_dev_artifact_candidates(&sub, max_depth, current_depth + 1, protected_lower)
+            })
+            .collect();
+        candidates.extend(par_found);
+    } else {
+        for sub in subdirs_to_recurse {
+            candidates.extend(collect_dev_artifact_candidates(
+                &sub,
+                max_depth,
+                current_depth + 1,
+                protected_lower,
+            ));
+        }
     }
+
+    candidates
+}
+
+#[cfg(windows)]
+fn find_dev_artifacts(
+    current_path: &std::path::Path,
+    max_depth: usize,
+    current_depth: usize,
+    protected_lower: &[String],
+    results: &mut Vec<crate::models::DevCleanItem>,
+) {
+    let candidates =
+        collect_dev_artifact_candidates(current_path, max_depth, current_depth, protected_lower);
+    let measured: Vec<crate::models::DevCleanItem> = candidates
+        .into_par_iter()
+        .filter_map(|(sub_str, parent_name, name, is_unmistakable_artifact)| {
+            let (size, count) = fast_win32_scan_dir(&sub_str, 10, 0);
+            if size == 0 {
+                return None;
+            }
+            Some(crate::models::DevCleanItem {
+                id: sub_str.clone(),
+                project_name: parent_name,
+                artifact_type: name,
+                path: sub_str,
+                size_bytes: size,
+                file_count: count,
+                is_selected: is_unmistakable_artifact,
+            })
+        })
+        .collect();
+    results.extend(measured);
 }
 
 #[cfg(not(windows))]
@@ -1849,14 +1889,16 @@ pub async fn dev_clean_scan(
             scan_roots.push(std::path::PathBuf::from(format!("{}:\\", drive_letter)));
         }
 
-        let mut all_items = Vec::new();
-        for root in scan_roots {
-            let scoped =
-                crate::deep_clean::scope_protected_rules(&prot, &root.to_string_lossy());
-            let mut root_items = Vec::new();
-            find_dev_artifacts(&root, 6, 0, &scoped, &mut root_items);
-            all_items.extend(root_items);
-        }
+        let mut all_items: Vec<crate::models::DevCleanItem> = scan_roots
+            .into_par_iter()
+            .flat_map(|root| {
+                let scoped =
+                    crate::deep_clean::scope_protected_rules(&prot, &root.to_string_lossy());
+                let mut root_items = Vec::new();
+                find_dev_artifacts(&root, 6, 0, &scoped, &mut root_items);
+                root_items
+            })
+            .collect();
 
         all_items.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
 
@@ -1939,66 +1981,124 @@ pub async fn dev_clean_purge(
 // Duplicate Finder Engine (Fast 3-Tier Hash & Cluster Matcher)
 // ==========================================================================
 
-fn fast_partial_hash(path: &std::path::Path) -> Option<u64> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut buffer = [0u8; 4096];
-    let bytes_read = file.read(&mut buffer).ok()?;
-    if bytes_read == 0 {
-        return None;
-    }
-
-    let mut hash = 0xcbf29ce484222325u64;
-    for &b in &buffer[..bytes_read] {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    Some(hash)
+#[inline]
+#[cfg(windows)]
+fn open_seq_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+        .open(path)
 }
 
-fn fast_full_hash(path: &std::path::Path) -> Option<u64> {
-    use std::io::Read;
+#[inline]
+#[cfg(not(windows))]
+fn open_seq_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
+#[inline]
+fn read_up_to<R: std::io::Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut total = 0;
+    while total < buf.len() {
+        let n = reader.read(&mut buf[total..])?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    Ok(total)
+}
+
+#[inline]
+fn hash_bytes_256_step(state: &mut [u64; 4], data: &[u8]) {
+    const K0: u64 = 0x517cc1b727220a95;
+    const K1: u64 = 0x9e3779b97f4a7c15;
+    const K2: u64 = 0xbf58476d1ce4e5b9;
+    const K3: u64 = 0x94d049bb133111eb;
+
+    let mut chunks = data.chunks_exact(8);
+    for chunk in &mut chunks {
+        let v = u64::from_le_bytes(chunk.try_into().unwrap());
+        state[0] = (state[0].rotate_left(5) ^ v).wrapping_mul(K0);
+        state[1] = (state[1].rotate_left(13) ^ v.wrapping_add(K1)).wrapping_mul(K1);
+        state[2] = (state[2].rotate_left(23) ^ (v ^ state[0])).wrapping_mul(K2);
+        state[3] = (state[3].rotate_left(31) ^ v.rotate_left(17)).wrapping_mul(K3);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        let v = u64::from_le_bytes(tail);
+        state[0] = (state[0].rotate_left(5) ^ v).wrapping_mul(K0);
+        state[1] = (state[1].rotate_left(13) ^ v.wrapping_add(K1)).wrapping_mul(K1);
+        state[2] = (state[2].rotate_left(23) ^ (v ^ state[0])).wrapping_mul(K2);
+        state[3] = (state[3].rotate_left(31) ^ v.rotate_left(17)).wrapping_mul(K3);
+    }
+}
+
+fn fast_partial_hash(path: &std::path::Path, file_size: u64) -> Option<[u64; 4]> {
+    use std::io::{Read, Seek, SeekFrom};
+    // Plain open (without FILE_FLAG_SEQUENTIAL_SCAN) avoids OS read-ahead waste on 4 KB samples
     let mut file = std::fs::File::open(path).ok()?;
-    let mut buffer = [0u8; 16384];
-    let mut hash = 0xcbf29ce484222325u64;
+    let mut state = [
+        0xcbf29ce484222325u64 ^ file_size,
+        0x9e3779b97f4a7c15u64.wrapping_add(file_size),
+        0xbf58476d1ce4e5b9u64 ^ file_size.rotate_left(19),
+        0x94d049bb133111ebu64 ^ file_size.rotate_right(11),
+    ];
+
+    if file_size <= 16_384 {
+        let mut buffer = [0u8; 16_384];
+        let read_total = read_up_to(&mut file, &mut buffer).ok()?;
+        if read_total == 0 {
+            return None;
+        }
+        hash_bytes_256_step(&mut state, &buffer[..read_total]);
+        return Some(state);
+    }
+
+    // Zero-seek single 4 KB head read for all files < 1 MB
+    let mut buffer = [0u8; 4096];
+    let n_head = file.read(&mut buffer).ok()?;
+    if n_head == 0 {
+        return None;
+    }
+    hash_bytes_256_step(&mut state, &buffer[..n_head]);
+
+    if file_size >= 1_048_576 {
+        // Tail sample only on >= 1 MB files to avoid reading entire large containers with matching headers
+        let tail_off = file_size.saturating_sub(4096);
+        if file.seek(SeekFrom::Start(tail_off)).is_ok() {
+            if let Ok(n_tail) = file.read(&mut buffer) {
+                hash_bytes_256_step(&mut state, &buffer[..n_tail]);
+            }
+        }
+    }
+
+    Some(state)
+}
+
+fn fast_full_hash_256(path: &std::path::Path, file_size: u64) -> Option<[u64; 4]> {
+    use std::io::Read;
+    let mut file = open_seq_file(path).ok()?;
+    let mut buffer = [0u8; 65_536];
+    let mut state = [
+        0xcbf29ce484222325u64 ^ file_size,
+        0x9e3779b97f4a7c15u64.wrapping_add(file_size),
+        0xbf58476d1ce4e5b9u64 ^ file_size.rotate_left(19),
+        0x94d049bb133111ebu64 ^ file_size.rotate_right(11),
+    ];
 
     loop {
         let bytes_read = file.read(&mut buffer).ok()?;
         if bytes_read == 0 {
             break;
         }
-        for &b in &buffer[..bytes_read] {
-            hash ^= b as u64;
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
+        hash_bytes_256_step(&mut state, &buffer[..bytes_read]);
     }
-    Some(hash)
-}
-
-fn files_are_byte_identical(a: &std::path::Path, b: &std::path::Path) -> bool {
-    use std::io::Read;
-    let (Ok(mut fa), Ok(mut fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
-        return false;
-    };
-    let mut buf_a = [0u8; 65_536];
-    let mut buf_b = [0u8; 65_536];
-    loop {
-        let Ok(na) = fa.read(&mut buf_a) else {
-            return false;
-        };
-        let Ok(nb) = fb.read(&mut buf_b) else {
-            return false;
-        };
-        if na != nb {
-            return false;
-        }
-        if na == 0 {
-            return true;
-        }
-        if buf_a[..na] != buf_b[..nb] {
-            return false;
-        }
-    }
+    Some(state)
 }
 
 #[cfg(windows)]
@@ -2035,6 +2135,62 @@ fn file_volume_and_index(path: &std::path::Path) -> Option<(u32, u64)> {
 }
 
 #[cfg(windows)]
+#[inline]
+fn is_dup_skipped_dir(name_lower: &str) -> bool {
+    name_lower.starts_with('.')
+        || matches!(
+            name_lower,
+            "$recycle.bin"
+                | "system volume information"
+                | "windows"
+                | "appdata"
+                | "recovery"
+                | "program files"
+                | "program files (x86)"
+                | "programdata"
+                | "windowsapps"
+                | "wpsystem"
+                | "node_modules"
+                | "__pycache__"
+                | "venv"
+                | "target"
+                | "site-packages"
+                | "pkgs"
+                | "conda-meta"
+        )
+}
+
+#[cfg(windows)]
+#[inline]
+fn is_dup_skipped_ext(name: &str) -> bool {
+    let Some(ext) = std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+    else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "dll"
+            | "pyd"
+            | "sys"
+            | "ocx"
+            | "drv"
+            | "so"
+            | "dylib"
+            | "rlib"
+            | "lib"
+            | "a"
+            | "obj"
+            | "o"
+            | "pdb"
+            | "pyc"
+            | "pyo"
+            | "class"
+    )
+}
+
+#[cfg(windows)]
 fn collect_candidate_files(
     current_path: &std::path::Path,
     max_depth: usize,
@@ -2042,10 +2198,13 @@ fn collect_candidate_files(
     protected_lower: &[String],
     files_out: &mut Vec<(String, u64)>,
 ) {
-    if current_depth > max_depth || !current_path.exists() {
+    if current_depth > max_depth {
         return;
     }
-    if crate::deep_clean::path_matches_protected(&current_path.to_string_lossy(), protected_lower) {
+    let has_prot = !protected_lower.is_empty();
+    if has_prot
+        && crate::deep_clean::path_matches_protected(&current_path.to_string_lossy(), protected_lower)
+    {
         return;
     }
 
@@ -2085,9 +2244,14 @@ fn collect_candidate_files(
                 if !is_reparse && current_depth < max_depth {
                     if let Ok(name) = String::from_utf16(&find_data.cFileName[..name_len]) {
                         let name_lower = name.to_lowercase();
-                        if !name_lower.starts_with('.') && name_lower != "$recycle.bin" && name_lower != "system volume information" && name_lower != "windows" && name_lower != "appdata" {
+                        if !is_dup_skipped_dir(&name_lower) {
                             let sub_p = current_path.join(name);
-                            if !crate::deep_clean::path_matches_protected(&sub_p.to_string_lossy(), protected_lower) {
+                            if !has_prot
+                                || !crate::deep_clean::path_matches_protected(
+                                    &sub_p.to_string_lossy(),
+                                    protected_lower,
+                                )
+                            {
                                 subdirs.push(sub_p);
                             }
                         }
@@ -2095,12 +2259,16 @@ fn collect_candidate_files(
                 }
             } else if !is_reparse {
                 let size = ((find_data.nFileSizeHigh as u64) << 32) | (find_data.nFileSizeLow as u64);
-                if size >= 10 * 1024 {
+                if size >= 64 * 1024 {
                     if let Ok(name) = String::from_utf16(&find_data.cFileName[..name_len]) {
-                        let file_path = current_path.join(name);
-                        let file_str = file_path.to_string_lossy().to_string();
-                        if !crate::deep_clean::path_matches_protected(&file_str, protected_lower) {
-                            files_out.push((file_str, size));
+                        if !is_dup_skipped_ext(&name) {
+                            let file_path = current_path.join(name);
+                            let file_str = file_path.to_string_lossy().to_string();
+                            if !has_prot
+                                || !crate::deep_clean::path_matches_protected(&file_str, protected_lower)
+                            {
+                                files_out.push((file_str, size));
+                            }
                         }
                     }
                 }
@@ -2116,8 +2284,20 @@ fn collect_candidate_files(
         FindClose(handle);
     }
 
-    for sub in subdirs {
-        collect_candidate_files(&sub, max_depth, current_depth + 1, protected_lower, files_out);
+    if current_depth <= 2 && subdirs.len() > 1 {
+        let sub_files: Vec<(String, u64)> = subdirs
+            .into_par_iter()
+            .flat_map(|sub| {
+                let mut local = Vec::new();
+                collect_candidate_files(&sub, max_depth, current_depth + 1, protected_lower, &mut local);
+                local
+            })
+            .collect();
+        files_out.extend(sub_files);
+    } else {
+        for sub in subdirs {
+            collect_candidate_files(&sub, max_depth, current_depth + 1, protected_lower, files_out);
+        }
     }
 }
 
@@ -2162,31 +2342,51 @@ fn duplicate_scan_blocking(
         scan_roots.push(std::path::PathBuf::from(format!("{}:\\", drive_letter)));
     }
 
-    let mut all_files = Vec::new();
-    for root in scan_roots {
-        let scoped = crate::deep_clean::scope_protected_rules(protected_lower, &root.to_string_lossy());
-        collect_candidate_files(&root, 5, 0, &scoped, &mut all_files);
-    }
+    let all_files: Vec<(String, u64)> = scan_roots
+        .into_par_iter()
+        .flat_map(|root| {
+            let scoped = crate::deep_clean::scope_protected_rules(protected_lower, &root.to_string_lossy());
+            let mut local = Vec::new();
+            collect_candidate_files(&root, 5, 0, &scoped, &mut local);
+            local
+        })
+        .collect();
 
     let mut size_map: std::collections::HashMap<u64, Vec<String>> = std::collections::HashMap::new();
     for (path, size) in all_files {
         size_map.entry(size).or_default().push(path);
     }
 
-    let candidate_groups: Vec<(u64, Vec<String>)> = size_map
+    let flat_candidates: Vec<(u64, String)> = size_map
         .into_iter()
         .filter(|(_, paths)| paths.len() >= 2)
+        .flat_map(|(size, paths)| paths.into_iter().map(move |p| (size, p)))
         .collect();
 
-    let duplicate_groups: Vec<crate::models::DuplicateGroup> = candidate_groups
+    // Stage 1: Flat-parallel partial hash across all same-size candidates
+    let partial_results: Vec<((u64, [u64; 4]), String)> = flat_candidates
         .into_par_iter()
-        .flat_map(|(size, paths)| {
-            // Filter out NTFS hardlinks pointing to the exact same underlying file inode (deleting one frees 0 bytes)
+        .filter_map(|(size, p)| {
+            fast_partial_hash(std::path::Path::new(&p), size).map(|h| ((size, h), p))
+        })
+        .collect();
+
+    let mut partial_map: std::collections::HashMap<(u64, [u64; 4]), Vec<String>> =
+        std::collections::HashMap::new();
+    for (key, p) in partial_results {
+        partial_map.entry(key).or_default().push(p);
+    }
+
+    // Stage 2: Filter out NTFS hardlinks per matching bucket
+    let inode_buckets: Vec<(u64, [u64; 4], Vec<String>)> = partial_map
+        .into_par_iter()
+        .filter(|(_, p_paths)| p_paths.len() >= 2)
+        .filter_map(|((size, part_h), p_paths)| {
             #[cfg(windows)]
             let unique_inode_paths: Vec<String> = {
                 let mut seen_ids = std::collections::HashSet::new();
-                let mut filtered = Vec::with_capacity(paths.len());
-                for p in paths {
+                let mut filtered = Vec::with_capacity(p_paths.len());
+                for p in p_paths {
                     if let Some(id) = file_volume_and_index(std::path::Path::new(&p)) {
                         if seen_ids.insert(id) {
                             filtered.push(p);
@@ -2198,84 +2398,76 @@ fn duplicate_scan_blocking(
                 filtered
             };
             #[cfg(not(windows))]
-            let unique_inode_paths = paths;
+            let unique_inode_paths = p_paths;
 
-            if unique_inode_paths.len() < 2 {
-                return Vec::new();
+            if unique_inode_paths.len() >= 2 {
+                Some((size, part_h, unique_inode_paths))
+            } else {
+                None
             }
+        })
+        .collect();
 
-            let mut partial_map: std::collections::HashMap<u64, Vec<String>> = std::collections::HashMap::new();
-            for p in unique_inode_paths {
-                let path_buf = std::path::PathBuf::from(&p);
-                if let Some(h) = fast_partial_hash(&path_buf) {
-                    partial_map.entry(h).or_default().push(p);
-                }
+    // Stage 3: Flat-parallel 256-bit full hash (skip <=16 KB since Stage 1 already hashed 100% of bytes)
+    let mut verified_buckets: Vec<(u64, [u64; 4], Vec<String>)> = Vec::new();
+    let mut large_inputs: Vec<(u64, String)> = Vec::new();
+    for (size, part_h, paths) in inode_buckets {
+        if size <= 16_384 {
+            verified_buckets.push((size, part_h, paths));
+        } else {
+            for p in paths {
+                large_inputs.push((size, p));
             }
+        }
+    }
 
-            let mut groups = Vec::new();
-            for (_part_h, p_paths) in partial_map {
-                if p_paths.len() >= 2 {
-                    let mut full_map: std::collections::HashMap<u64, Vec<String>> = std::collections::HashMap::new();
-                    for p in p_paths {
-                        let path_buf = std::path::PathBuf::from(&p);
-                        if let Some(fh) = fast_full_hash(&path_buf) {
-                            full_map.entry(fh).or_default().push(p);
-                        }
-                    }
+    if !large_inputs.is_empty() {
+        let full_results: Vec<((u64, [u64; 4]), String)> = large_inputs
+            .into_par_iter()
+            .filter_map(|(size, p)| {
+                fast_full_hash_256(std::path::Path::new(&p), size).map(|fh| ((size, fh), p))
+            })
+            .collect();
 
-                    for (fh, matched_paths) in full_map {
-                        if matched_paths.len() >= 2 {
-                            // Partition by exact byte-for-byte equality to eliminate hash collisions
-                            let mut exact_clusters: Vec<Vec<String>> = Vec::new();
-                            for p in matched_paths {
-                                let p_buf = std::path::PathBuf::from(&p);
-                                let mut placed = false;
-                                for cluster in &mut exact_clusters {
-                                    let anchor = std::path::Path::new(&cluster[0]);
-                                    if files_are_byte_identical(anchor, &p_buf) {
-                                        cluster.push(p.clone());
-                                        placed = true;
-                                        break;
-                                    }
-                                }
-                                if !placed {
-                                    exact_clusters.push(vec![p]);
-                                }
-                            }
-
-                            for (c_idx, verified_paths) in exact_clusters.into_iter().enumerate() {
-                                if verified_paths.len() < 2 {
-                                    continue;
-                                }
-                                let file_name = std::path::Path::new(&verified_paths[0])
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().to_string())
-                                    .unwrap_or_else(|| "Duplicate".to_string());
-
-                                let wasted = (verified_paths.len() - 1) as u64 * size;
-                                let files = verified_paths
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(idx, path)| crate::models::DuplicateFileItem {
-                                        path: path.clone(),
-                                        size_bytes: size,
-                                        is_selected: idx > 0,
-                                    })
-                                    .collect();
-
-                                groups.push(crate::models::DuplicateGroup {
-                                    id: format!("{}_{:x}_{}", file_name, fh, c_idx),
-                                    file_name,
-                                    size_bytes: size,
-                                    wasted_bytes: wasted,
-                                    files,
-                                });
-                            }
-                        }
-                    }
-                }
+        let mut full_map: std::collections::HashMap<(u64, [u64; 4]), Vec<String>> =
+            std::collections::HashMap::new();
+        for (key, p) in full_results {
+            full_map.entry(key).or_default().push(p);
+        }
+        for ((size, fh), matched_paths) in full_map {
+            if matched_paths.len() >= 2 {
+                verified_buckets.push((size, fh, matched_paths));
             }
-            groups
+        }
+    }
+
+    let duplicate_groups: Vec<crate::models::DuplicateGroup> = verified_buckets
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (size, fh, verified_paths))| {
+            let file_name = std::path::Path::new(&verified_paths[0])
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "Duplicate".to_string());
+
+            let wasted = (verified_paths.len() - 1) as u64 * size;
+            let files = verified_paths
+                .iter()
+                .enumerate()
+                .map(|(i, path)| crate::models::DuplicateFileItem {
+                    path: path.clone(),
+                    size_bytes: size,
+                    is_selected: i > 0,
+                })
+                .collect();
+
+            crate::models::DuplicateGroup {
+                id: format!("{}_{:x}_{}", file_name, fh[0], idx),
+                file_name,
+                size_bytes: size,
+                wasted_bytes: wasted,
+                files,
+            }
         })
         .collect();
 
@@ -2612,12 +2804,26 @@ fn measure_dir_for_space_saver(
         FindClose(handle);
     }
 
-    for sub in subdirs {
-        let (s, c, child_prot) = measure_dir_for_space_saver(&sub, max_depth - 1, protected_lower);
-        total_size += s;
-        total_count += c;
-        if child_prot {
-            has_protected = true;
+    if max_depth >= 7 && subdirs.len() > 1 {
+        let par_res: Vec<(u64, usize, bool)> = subdirs
+            .into_par_iter()
+            .map(|sub| measure_dir_for_space_saver(&sub, max_depth - 1, protected_lower))
+            .collect();
+        for (s, c, child_prot) in par_res {
+            total_size += s;
+            total_count += c;
+            if child_prot {
+                has_protected = true;
+            }
+        }
+    } else {
+        for sub in subdirs {
+            let (s, c, child_prot) = measure_dir_for_space_saver(&sub, max_depth - 1, protected_lower);
+            total_size += s;
+            total_count += c;
+            if child_prot {
+                has_protected = true;
+            }
         }
     }
 
@@ -2701,6 +2907,198 @@ fn dir_contains_protected(
     false
 }
 
+#[cfg(windows)]
+fn find_space_saver_candidates(
+    root: &std::path::Path,
+    min_folder_depth: usize,
+    max_depth: usize,
+    current_depth: usize,
+    protected_lower: &[String],
+    results: &mut Vec<crate::models::SpaceSaverItem>,
+) {
+    if current_depth > max_depth {
+        return;
+    }
+    let has_prot = !protected_lower.is_empty();
+    if has_prot
+        && crate::deep_clean::path_matches_protected(&root.to_string_lossy(), protected_lower)
+    {
+        return;
+    }
+
+    let search_pattern = format!("{}\\*", root.to_string_lossy().trim_end_matches(['\\', '/']));
+    let mut wide: Vec<u16> = search_pattern.encode_utf16().collect();
+    wide.push(0);
+
+    let mut find_data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    let handle = unsafe {
+        FindFirstFileExW(
+            wide.as_ptr(),
+            FindExInfoBasic,
+            &mut find_data as *mut _ as *mut _,
+            FindExSearchNameMatch,
+            std::ptr::null(),
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return;
+    }
+
+    let mut subdirs_to_scan: Vec<(std::path::PathBuf, String, String)> = Vec::new();
+
+    loop {
+        let name_len = find_data.cFileName.iter().position(|&c| c == 0).unwrap_or(find_data.cFileName.len());
+        let is_dot = name_len == 1 && find_data.cFileName[0] == b'.' as u16;
+        let is_dotdot = name_len == 2 && find_data.cFileName[0] == b'.' as u16 && find_data.cFileName[1] == b'.' as u16;
+
+        if !is_dot && !is_dotdot && name_len > 0 {
+            let attrs = find_data.dwFileAttributes;
+            let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+
+            if !is_reparse {
+                if let Ok(name) = String::from_utf16(&find_data.cFileName[..name_len]) {
+                    let name_lower = name.to_lowercase();
+                    let skip_dir = is_dir
+                        && (name.starts_with('$')
+                            || matches!(
+                                name_lower.as_str(),
+                                "system volume information"
+                                    | "windows"
+                                    | "programdata"
+                                    | "program files"
+                                    | "program files (x86)"
+                                    | "recovery"
+                                    | "appdata"
+                                    | "node_modules"
+                                    | ".git"
+                            ));
+
+                    if !skip_dir {
+                        let path = root.join(&name);
+                        let path_str = path.to_string_lossy().to_string();
+                        if !has_prot
+                            || !crate::deep_clean::path_matches_protected(&path_str, protected_lower)
+                        {
+                            if is_dir {
+                                subdirs_to_scan.push((path, path_str, name));
+                            } else {
+                                let file_size = ((find_data.nFileSizeHigh as u64) << 32)
+                                    | (find_data.nFileSizeLow as u64);
+                                if file_size >= 15 * 1024 * 1024 {
+                                    let ext = std::path::Path::new(&name)
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .map(|s| s.to_ascii_lowercase())
+                                        .unwrap_or_default();
+
+                                    let (is_candidate, ratio_pct, category) = match ext.as_str() {
+                                        "log" | "txt" | "json" | "xml" | "yaml" | "yml" => (true, 75u32, "Log / Text"),
+                                        "csv" | "sql" | "dump" | "bak" | "dat" | "db" => (true, 65u32, "Database / Dataset"),
+                                        "bmp" | "wav" | "raw" | "tga" | "psd" => (true, 60u32, "Uncompressed Media"),
+                                        "iso" | "vmdk" | "vdi" | "qcow2" | "img" => (true, 40u32, "Disk Image / VM"),
+                                        "tar" => (true, 50u32, "Uncompressed Archive"),
+                                        "exe" | "dll" | "pdb" | "bin" => (true, 45u32, "Binary / Executable"),
+                                        _ => {
+                                            if file_size >= 50 * 1024 * 1024
+                                                && !matches!(
+                                                    ext.as_str(),
+                                                    "zip" | "7z" | "rar" | "gz" | "xz" | "bz2" | "mp4" | "mkv" | "jpg" | "jpeg" | "png" | "webp" | "mp3" | "aac"
+                                                )
+                                            {
+                                                (true, 40u32, "Large File")
+                                            } else {
+                                                (false, 0u32, "")
+                                            }
+                                        }
+                                    };
+
+                                    if is_candidate {
+                                        let savings = (file_size * ratio_pct as u64) / 100;
+                                        results.push(crate::models::SpaceSaverItem {
+                                            id: format!("file_{}", path_str),
+                                            name,
+                                            path: path_str,
+                                            is_dir: false,
+                                            original_size_bytes: file_size,
+                                            estimated_compressed_bytes: file_size - savings,
+                                            estimated_savings_bytes: savings,
+                                            compression_ratio_pct: ratio_pct,
+                                            category: category.to_string(),
+                                            file_count: 1,
+                                            is_selected: true,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if unsafe { FindNextFileW(handle, &mut find_data) } == 0 {
+            break;
+        }
+    }
+
+    unsafe {
+        FindClose(handle);
+    }
+
+    let evaluate_dir = |(path, path_str, name): (std::path::PathBuf, String, String)| -> Vec<crate::models::SpaceSaverItem> {
+        let mut local = Vec::new();
+        if current_depth >= min_folder_depth && current_depth <= 3 {
+            let (dir_size, dir_files, has_protected) =
+                measure_dir_for_space_saver(&path, 8, protected_lower);
+            if dir_size >= 40 * 1024 * 1024 && dir_files > 3 && !has_protected {
+                let ratio_pct = 50u32;
+                let savings = (dir_size * ratio_pct as u64) / 100;
+                local.push(crate::models::SpaceSaverItem {
+                    id: format!("dir_{}", path_str),
+                    name,
+                    path: path_str,
+                    is_dir: true,
+                    original_size_bytes: dir_size,
+                    estimated_compressed_bytes: dir_size - savings,
+                    estimated_savings_bytes: savings,
+                    compression_ratio_pct: ratio_pct,
+                    category: "Bulky Folder".to_string(),
+                    file_count: dir_files,
+                    is_selected: true,
+                });
+                return local;
+            }
+            if dir_size < 15 * 1024 * 1024 {
+                return local;
+            }
+        }
+        find_space_saver_candidates(
+            &path,
+            min_folder_depth,
+            max_depth,
+            current_depth + 1,
+            protected_lower,
+            &mut local,
+        );
+        local
+    };
+
+    if current_depth <= 2 && subdirs_to_scan.len() > 1 {
+        let par_items: Vec<crate::models::SpaceSaverItem> = subdirs_to_scan
+            .into_par_iter()
+            .flat_map(evaluate_dir)
+            .collect();
+        results.extend(par_items);
+    } else {
+        for sub in subdirs_to_scan {
+            results.extend(evaluate_dir(sub));
+        }
+    }
+}
+
+#[cfg(not(windows))]
 fn find_space_saver_candidates(
     root: &std::path::Path,
     min_folder_depth: usize,
@@ -2732,13 +3130,6 @@ fn find_space_saver_candidates(
         };
         if meta.file_type().is_symlink() {
             continue;
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                continue;
-            }
         }
         let name = entry.file_name().to_string_lossy().to_string();
         let name_lower = name.to_lowercase();

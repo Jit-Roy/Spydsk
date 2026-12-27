@@ -1179,88 +1179,95 @@ fn scan_browser_instance(
     Some((instance, targets, origin_hogs))
 }
 
+pub(crate) fn browser_cache_scan_blocking(
+    retention_days: Option<u32>,
+    protected_paths: Option<Vec<String>>,
+) -> BrowserCacheScanResult {
+    let prot_lower = crate::deep_clean::normalize_protected_rules(protected_paths);
+    let start = std::time::Instant::now();
+    let ret_days = retention_days.unwrap_or(0);
+    let cutoff_ft = retention_cutoff_filetime(ret_days);
+    let now_unix = now_unix_secs();
+
+    let scanned: Vec<(
+        BrowserInstanceInfo,
+        Vec<BrowserCacheTarget>,
+        Vec<BrowserOriginHog>,
+    )> = CHROMIUM_BROWSERS
+        .par_iter()
+        .filter_map(|&def| scan_browser_instance(def, cutoff_ft, now_unix, &prot_lower))
+        .collect();
+
+    let mut browsers = Vec::new();
+    let mut targets = Vec::new();
+    let mut origin_hogs = Vec::new();
+
+    for (inst, t_list, h_list) in scanned {
+        browsers.push(inst);
+        targets.extend(t_list);
+        origin_hogs.extend(h_list);
+    }
+
+    // Keep Chrome first, then sort others by total size descending
+    browsers.sort_by(|a, b| {
+        if a.browser_id == "chrome" {
+            std::cmp::Ordering::Less
+        } else if b.browser_id == "chrome" {
+            std::cmp::Ordering::Greater
+        } else {
+            b.total_bytes.cmp(&a.total_bytes)
+        }
+    });
+
+    targets.sort_by_key(|t| std::cmp::Reverse(t.size_bytes));
+    origin_hogs.sort_by_key(|h| std::cmp::Reverse(h.size_bytes));
+    if origin_hogs.len() > 60 {
+        origin_hogs.truncate(60);
+    }
+
+    let total_user_data_bytes: u64 = browsers.iter().map(|b| b.total_bytes).sum();
+    let total_safe_cache_bytes: u64 = targets
+        .iter()
+        .filter(|t| t.tier == "safe")
+        .map(|t| t.size_bytes)
+        .sum();
+    let total_eligible_safe_bytes: u64 = targets
+        .iter()
+        .filter(|t| t.tier == "safe")
+        .map(|t| t.eligible_size_bytes)
+        .sum();
+    let total_caution_bytes: u64 = targets
+        .iter()
+        .filter(|t| t.tier == "caution")
+        .map(|t| t.size_bytes)
+        .sum();
+    let total_site_data_bytes: u64 = targets
+        .iter()
+        .filter(|t| t.tier == "site_data")
+        .map(|t| t.size_bytes)
+        .sum();
+
+    BrowserCacheScanResult {
+        browsers,
+        targets,
+        origin_hogs,
+        total_user_data_bytes,
+        total_safe_cache_bytes,
+        total_eligible_safe_bytes,
+        total_caution_bytes,
+        total_site_data_bytes,
+        retention_days: ret_days,
+        elapsed_ms: start.elapsed().as_millis() as u64,
+    }
+}
+
 #[tauri::command]
 pub async fn browser_cache_scan(
     retention_days: Option<u32>,
     protected_paths: Option<Vec<String>>,
 ) -> Result<BrowserCacheScanResult, String> {
-    let prot_lower = crate::deep_clean::normalize_protected_rules(protected_paths);
     tauri::async_runtime::spawn_blocking(move || {
-        let start = std::time::Instant::now();
-        let ret_days = retention_days.unwrap_or(0);
-        let cutoff_ft = retention_cutoff_filetime(ret_days);
-        let now_unix = now_unix_secs();
-
-        let scanned: Vec<(
-            BrowserInstanceInfo,
-            Vec<BrowserCacheTarget>,
-            Vec<BrowserOriginHog>,
-        )> = CHROMIUM_BROWSERS
-            .par_iter()
-            .filter_map(|&def| scan_browser_instance(def, cutoff_ft, now_unix, &prot_lower))
-            .collect();
-
-        let mut browsers = Vec::new();
-        let mut targets = Vec::new();
-        let mut origin_hogs = Vec::new();
-
-        for (inst, t_list, h_list) in scanned {
-            browsers.push(inst);
-            targets.extend(t_list);
-            origin_hogs.extend(h_list);
-        }
-
-        // Keep Chrome first, then sort others by total size descending
-        browsers.sort_by(|a, b| {
-            if a.browser_id == "chrome" {
-                std::cmp::Ordering::Less
-            } else if b.browser_id == "chrome" {
-                std::cmp::Ordering::Greater
-            } else {
-                b.total_bytes.cmp(&a.total_bytes)
-            }
-        });
-
-        targets.sort_by_key(|t| std::cmp::Reverse(t.size_bytes));
-        origin_hogs.sort_by_key(|h| std::cmp::Reverse(h.size_bytes));
-        if origin_hogs.len() > 60 {
-            origin_hogs.truncate(60);
-        }
-
-        let total_user_data_bytes: u64 = browsers.iter().map(|b| b.total_bytes).sum();
-        let total_safe_cache_bytes: u64 = targets
-            .iter()
-            .filter(|t| t.tier == "safe")
-            .map(|t| t.size_bytes)
-            .sum();
-        let total_eligible_safe_bytes: u64 = targets
-            .iter()
-            .filter(|t| t.tier == "safe")
-            .map(|t| t.eligible_size_bytes)
-            .sum();
-        let total_caution_bytes: u64 = targets
-            .iter()
-            .filter(|t| t.tier == "caution")
-            .map(|t| t.size_bytes)
-            .sum();
-        let total_site_data_bytes: u64 = targets
-            .iter()
-            .filter(|t| t.tier == "site_data")
-            .map(|t| t.size_bytes)
-            .sum();
-
-        Ok(BrowserCacheScanResult {
-            browsers,
-            targets,
-            origin_hogs,
-            total_user_data_bytes,
-            total_safe_cache_bytes,
-            total_eligible_safe_bytes,
-            total_caution_bytes,
-            total_site_data_bytes,
-            retention_days: ret_days,
-            elapsed_ms: start.elapsed().as_millis() as u64,
-        })
+        Ok(browser_cache_scan_blocking(retention_days, protected_paths))
     })
     .await
     .map_err(|e| format!("Browser cache scan failed: {}", e))?
